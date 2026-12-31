@@ -50,6 +50,22 @@ auth:
 	if !strings.Contains(errBuf.String(), "configuration valid") {
 		t.Fatalf("expected structured valid log, got %q", errBuf.String())
 	}
+
+	// Verify verify-db against a real temp SQLite database.
+	dbCfgPath := filepath.Join(dir, "kintai-db.yaml")
+	sqlitePath := filepath.Join(dir, "test.db")
+	dbCfg := strings.ReplaceAll(validCfg, "/var/lib/kintai/kintai.db", filepath.ToSlash(sqlitePath))
+	if err := os.WriteFile(dbCfgPath, []byte(dbCfg), 0o600); err != nil {
+		t.Fatalf("write db config: %v", err)
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"verify-db", "--config", dbCfgPath}, &out, &errBuf); code != exitCodeOK {
+		t.Fatalf("verify-db exit = %d, stderr = %s", code, errBuf.String())
+	}
+	if !strings.Contains(errBuf.String(), "database verified") {
+		t.Fatalf("expected database verified log, got %q", errBuf.String())
+	}
 }
 
 func TestCLIHealthcheck(t *testing.T) {

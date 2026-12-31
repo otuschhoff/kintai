@@ -19,6 +19,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/otuschhoff/kintai/config"
+	"github.com/otuschhoff/kintai/db"
 )
 
 var version = "0.1.0-dev"
@@ -28,6 +29,7 @@ const (
 	exitCodeError      = 1
 	exitCodePanic      = 2
 	healthcheckTimeout = 5 * time.Second
+	dbVerifyTimeout    = 10 * time.Second
 )
 
 type cliError string
@@ -97,7 +99,7 @@ func newRootCommand(logger *slog.Logger, stdout io.Writer) *cobra.Command {
 	root.AddCommand(
 		newVersionCommand(stdout),
 		newVerifyConfigCommand(logger, &cfgPath),
-		newVerifyDBCommand(&cfgPath),
+		newVerifyDBCommand(logger, &cfgPath),
 		newServeCommand(&cfgPath),
 		newHealthcheckCommand(logger),
 		newMigrateCommand(&cfgPath),
@@ -143,18 +145,62 @@ func newVerifyConfigCommand(logger *slog.Logger, cfgPath *string) *cobra.Command
 	}
 }
 
-func newVerifyDBCommand(cfgPath *string) *cobra.Command {
+func newVerifyDBCommand(logger *slog.Logger, cfgPath *string) *cobra.Command {
 	return &cobra.Command{
 		Use:   "verify-db",
 		Short: "Verify configured SQLite and/or Kerberos/TLS SQL Server connectivity",
 		Args:  cobra.NoArgs,
-		RunE: func(_ *cobra.Command, _ []string) error {
-			if _, err := config.Load(*cfgPath); err != nil {
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			cfg, err := config.Load(*cfgPath)
+			if err != nil {
 				return fmt.Errorf("load config: %w", err)
 			}
-			return fmt.Errorf("verify-db: %w", errNotImplemented)
+			probeCtx, cancel := context.WithTimeout(cmd.Context(), dbVerifyTimeout)
+			defer cancel()
+
+			switch cfg.Storage.Mode {
+			case config.StorageModeSQLite:
+				return probeSQLite(probeCtx, logger, cfg.Storage.SQLite)
+			case config.StorageModeMSSQL:
+				return probeMSSQL(probeCtx, logger, cfg.Storage.MSSQL, cfg.Server.DevMode)
+			case config.StorageModeMSSQLSync:
+				if err := probeMSSQL(probeCtx, logger, cfg.Storage.MSSQL, cfg.Server.DevMode); err != nil {
+					return err
+				}
+				return probeSQLite(probeCtx, logger, cfg.Storage.SQLite)
+			default:
+				return fmt.Errorf("%w: unsupported storage.mode %q", config.ErrInvalidConfig, cfg.Storage.Mode)
+			}
 		},
 	}
+}
+
+func probeSQLite(ctx context.Context, logger *slog.Logger, cfg config.SQLiteConfig) error {
+	h, err := db.OpenSQLite(ctx, cfg)
+	if err != nil {
+		return fmt.Errorf("open sqlite: %w", err)
+	}
+	defer func() { _ = h.Close() }()
+	st := db.Ping(ctx, h)
+	if !st.Healthy {
+		return fmt.Errorf("sqlite unhealthy: %s", st.Error)
+	}
+	logger.InfoContext(ctx, "database verified", "dialect", string(st.Dialect), "latency_ms", st.Latency.Milliseconds())
+	return nil
+}
+
+func probeMSSQL(ctx context.Context, logger *slog.Logger, cfg config.MSSQLConfig, devMode bool) error {
+	h, err := db.OpenMSSQL(ctx, cfg, devMode)
+	if err != nil {
+		return fmt.Errorf("open mssql: %w", err)
+	}
+	defer func() { _ = h.Close() }()
+	st := db.Ping(ctx, h)
+	if !st.Healthy {
+		return fmt.Errorf("mssql unhealthy: %s", st.Error)
+	}
+	logger.InfoContext(ctx, "database verified", "dialect", string(st.Dialect), "latency_ms", st.Latency.Milliseconds())
+	return nil
 }
 
 func newServeCommand(cfgPath *string) *cobra.Command {
