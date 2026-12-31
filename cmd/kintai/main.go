@@ -20,6 +20,7 @@ import (
 
 	"github.com/otuschhoff/kintai/config"
 	"github.com/otuschhoff/kintai/db"
+	"github.com/otuschhoff/kintai/migrate"
 )
 
 var version = "0.1.0-dev"
@@ -102,7 +103,7 @@ func newRootCommand(logger *slog.Logger, stdout io.Writer) *cobra.Command {
 		newVerifyDBCommand(logger, &cfgPath),
 		newServeCommand(&cfgPath),
 		newHealthcheckCommand(logger),
-		newMigrateCommand(&cfgPath),
+		newMigrateCommand(logger, &cfgPath),
 	)
 	return root
 }
@@ -253,33 +254,109 @@ func newHealthcheckCommand(logger *slog.Logger) *cobra.Command {
 	return cmd
 }
 
-func newMigrateCommand(cfgPath *string) *cobra.Command {
+func newMigrateCommand(logger *slog.Logger, cfgPath *string) *cobra.Command {
 	migrateCmd := &cobra.Command{
 		Use:   "migrate",
 		Short: "Full-schema online MSSQL to SQLite migration and cutover commands",
 	}
-	for _, sub := range []struct {
-		use   string
-		short string
-	}{
-		{use: "init", short: "Introspect MSSQL schema and initialize local SQLite database"},
-		{use: "sync", short: "Run resumable bulk copy and incremental delta synchronization"},
-		{use: "verify", short: "Verify row counts and streaming SHA-256 checksums across all tables"},
-		{use: "cutover", short: "Drain traffic, run final sync/verify, backup, and switch to sqlite mode"},
-		{use: "backup", short: "Create a consistent hot SQLite backup via VACUUM INTO"},
-	} {
-		name := sub.use
-		migrateCmd.AddCommand(&cobra.Command{
-			Use:   sub.use,
-			Short: sub.short,
-			Args:  cobra.NoArgs,
-			RunE: func(_ *cobra.Command, _ []string) error {
-				if _, err := config.Load(*cfgPath); err != nil {
-					return fmt.Errorf("load config: %w", err)
-				}
-				return fmt.Errorf("migrate %s: %w", name, errNotImplemented)
-			},
-		})
+	var backupOut string
+	backupCmd := &cobra.Command{
+		Use:   "backup",
+		Short: "Create a consistent hot SQLite backup via VACUUM INTO",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			cfg, err := config.Load(*cfgPath)
+			if err != nil {
+				return fmt.Errorf("load config: %w", err)
+			}
+			dst, err := db.OpenSQLite(cmd.Context(), cfg.Storage.SQLite)
+			if err != nil {
+				return fmt.Errorf("open sqlite for backup: %w", err)
+			}
+			defer func() { _ = dst.Close() }()
+			if err := db.HotBackup(cmd.Context(), dst, backupOut); err != nil {
+				return fmt.Errorf("hot backup: %w", err)
+			}
+			logger.InfoContext(cmd.Context(), "sqlite backup created", "path", backupOut)
+			return nil
+		},
 	}
+	backupCmd.Flags().StringVar(&backupOut, "out", "", "Destination path for SQLite hot backup")
+
+	migrateCmd.AddCommand(
+		newMigrateStepCommand(logger, cfgPath, "init", "Introspect MSSQL schema and initialize local SQLite database"),
+		newMigrateStepCommand(logger, cfgPath, "sync", "Run resumable bulk copy and incremental delta synchronization"),
+		newMigrateStepCommand(logger, cfgPath, "verify", "Verify row counts and streaming SHA-256 checksums across all tables"),
+		newMigrateStepCommand(logger, cfgPath, "cutover", "Drain traffic, run final sync/verify, backup, and switch to sqlite mode"),
+		backupCmd,
+	)
 	return migrateCmd
+}
+
+func newMigrateStepCommand(logger *slog.Logger, cfgPath *string, step, short string) *cobra.Command {
+	var backupOut string
+	cmd := &cobra.Command{
+		Use:   step,
+		Short: short,
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			cfg, err := config.Load(*cfgPath)
+			if err != nil {
+				return fmt.Errorf("load config: %w", err)
+			}
+			src, err := db.OpenMSSQL(cmd.Context(), cfg.Storage.MSSQL, cfg.Server.DevMode)
+			if err != nil {
+				return fmt.Errorf("open source mssql: %w", err)
+			}
+			defer func() { _ = src.Close() }()
+			dst, err := db.OpenSQLite(cmd.Context(), cfg.Storage.SQLite)
+			if err != nil {
+				return fmt.Errorf("open target sqlite: %w", err)
+			}
+			defer func() { _ = dst.Close() }()
+			return runMigrateStep(cmd.Context(), logger, step, src, dst, backupOut)
+		},
+	}
+	if step == "cutover" {
+		cmd.Flags().StringVar(&backupOut, "backup", "", "Optional pre-cutover SQLite hot backup path")
+	}
+	return cmd
+}
+
+func runMigrateStep(ctx context.Context, logger *slog.Logger, step string, src, dst *db.Handle, backupOut string) error {
+	tables, err := migrate.IntrospectSource(ctx, src)
+	if err != nil {
+		return fmt.Errorf("introspect source: %w", err)
+	}
+	switch step {
+	case "init":
+		if err := migrate.ApplySchema(ctx, dst, tables); err != nil {
+			return fmt.Errorf("apply schema: %w", err)
+		}
+		logger.InfoContext(ctx, "migration schema initialized", "tables", len(tables))
+		return nil
+	case "sync":
+		sum, err := migrate.SyncAll(ctx, src, dst, tables, migrate.DefaultSyncBatchSize)
+		if err != nil {
+			return fmt.Errorf("sync all: %w", err)
+		}
+		logger.InfoContext(ctx, "migration sync complete", "tables", len(sum.Tables), "rows", sum.TotalRows)
+		return nil
+	case "verify":
+		rep, err := migrate.VerifyAll(ctx, src, dst, tables)
+		if err != nil {
+			return fmt.Errorf("verify all: %w", err)
+		}
+		logger.InfoContext(ctx, "migration verify passed", "tables", len(rep.Tables))
+		return nil
+	case "cutover":
+		res, err := migrate.Cutover(ctx, src, dst, tables, backupOut, nil)
+		if err != nil {
+			return fmt.Errorf("cutover: %w", err)
+		}
+		logger.InfoContext(ctx, "migration cutover complete", "tables", len(res.Verify.Tables), "backup", res.BackupPath)
+		return nil
+	default:
+		return fmt.Errorf("unknown migrate step %q: %w", step, errNotImplemented)
+	}
 }
