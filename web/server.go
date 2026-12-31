@@ -39,6 +39,7 @@ type Dependencies struct {
 	Logger     *slog.Logger
 	Auditor    *audit.Logger
 	DB         *db.Handle
+	ArchiveDB  *db.Handle
 	Store      *store.Store
 	Sessions   *auth.SessionStore
 	OIDC       *auth.OIDCHandler

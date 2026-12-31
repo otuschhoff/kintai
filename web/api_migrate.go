@@ -15,8 +15,15 @@ func (s *Server) registerMigrateRoutes(mux *http.ServeMux) {
 	mux.Handle("POST /api/v1/admin/backup", s.guard(auth.RoleAdmin, http.HandlerFunc(s.handleAdminBackup)))
 }
 
+func (s *Server) archiveDB() *db.Handle {
+	if s.deps.ArchiveDB != nil {
+		return s.deps.ArchiveDB
+	}
+	return s.deps.DB
+}
+
 func (s *Server) handleListArchiveTables(w http.ResponseWriter, r *http.Request) {
-	tables, err := migrate.ListArchiveTables(r.Context(), s.deps.DB)
+	tables, err := migrate.ListArchiveTables(r.Context(), s.archiveDB())
 	if err != nil {
 		writeDomainError(w, err)
 		return
@@ -26,7 +33,7 @@ func (s *Server) handleListArchiveTables(w http.ResponseWriter, r *http.Request)
 
 func (s *Server) handleReadArchiveTable(w http.ResponseWriter, r *http.Request) {
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-	tbl, err := migrate.ReadArchiveTable(r.Context(), s.deps.DB, r.PathValue("name"), limit)
+	tbl, err := migrate.ReadArchiveTable(r.Context(), s.archiveDB(), r.PathValue("name"), limit)
 	if err != nil {
 		writeDomainError(w, err)
 		return
@@ -44,7 +51,7 @@ func (s *Server) handleAdminBackup(w http.ResponseWriter, r *http.Request) {
 		writeDomainError(w, err)
 		return
 	}
-	if err := db.HotBackup(r.Context(), s.deps.DB, body.DestPath); err != nil {
+	if err := db.HotBackup(r.Context(), s.archiveDB(), body.DestPath); err != nil {
 		writeDomainError(w, err)
 		return
 	}

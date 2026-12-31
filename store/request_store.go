@@ -23,7 +23,7 @@ func (s *Store) CreateAbsenceRequest(ctx context.Context, tx Executor, req domai
 	const q = `
 		INSERT INTO ANTRAEGE (
 			ANFINR, ANPENR, ANDATUMVON, ANDATUMBIS, ANBUCHUNGSSCHLUESSEL,
-			ANAKTUELLEEBENE, ANZIELEBENE, ANSTORNID, ANKOMMENTAR,
+			ANAKTUELLEEBENE, ANZIELEBENE, ANSTORNID, ANGRUND,
 			ANSOLLZEIT, ANFEIERTAG, ANSAMSTAG, ANSONNTAG
 		) VALUES (
 			@p1, @p2, @p3, @p4, @p5,
@@ -50,7 +50,7 @@ func (s *Store) CreateAbsenceRequest(ctx context.Context, tx Executor, req domai
 func (s *Store) GetAbsenceRequest(ctx context.Context, tx Executor, id int64) (domain.AbsenceRequest, error) {
 	const q = `
 		SELECT ANID, ANFINR, ANPENR, ANDATUMVON, ANDATUMBIS, COALESCE(ANBUCHUNGSSCHLUESSEL, ''),
-		       ANAKTUELLEEBENE, ANZIELEBENE, ANSTORNID, COALESCE(ANKOMMENTAR, ''),
+		       ANAKTUELLEEBENE, ANZIELEBENE, ANSTORNID, COALESCE(ANGRUND, ''),
 		       COALESCE(ANSOLLZEIT, 1), COALESCE(ANFEIERTAG, 0), COALESCE(ANSAMSTAG, 0), COALESCE(ANSONNTAG, 0)
 		FROM ANTRAEGE
 		WHERE ANID = @p1`

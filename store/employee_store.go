@@ -48,7 +48,7 @@ func (s *Store) GetCurrentEmployee(
 	}
 	const q = `
 		SELECT p.PEFINR, p.PENR, p.PEGUELTIG_AB, COALESCE(p.PEVNAME, ''), COALESCE(p.PENAME, ''),
-		       COALESCE(p.PEEMAIL, ''), p.PEAKTIV, p.PEEIN, p.PEAUS, p.PEGEB,
+		       COALESCE(p.PEMAIL, ''), p.PEAKTIV, p.PEEIN, p.PEAUS, p.PEGEB,
 		       COALESCE(p.PEABT, ''), COALESCE(p.PEKST, ''), COALESCE(p.PEGRP, ''),
 		       COALESCE(p.PEAUSWEIS, ''), COALESCE(p.PETERMINAL, ''),
 		       COALESCE(p.PETARIF, 0), COALESCE(p.PEUG, 0), COALESCE(p.PEFEIER, 0)
@@ -112,7 +112,7 @@ func (s *Store) ListEmployees(
 	if qStr := strings.TrimSpace(filter.Search); qStr != "" {
 		like := "%" + strings.ToLower(qStr) + "%"
 		ph := addArg(like)
-		conds = append(conds, "(LOWER(COALESCE(p.PENAME, '')) LIKE "+ph+" OR LOWER(COALESCE(p.PEVNAME, '')) LIKE "+ph+" OR LOWER(COALESCE(p.PEEMAIL, '')) LIKE "+ph+")")
+		conds = append(conds, "(LOWER(COALESCE(p.PENAME, '')) LIKE "+ph+" OR LOWER(COALESCE(p.PEVNAME, '')) LIKE "+ph+" OR LOWER(COALESCE(p.PEMAIL, '')) LIKE "+ph+")")
 	}
 
 	offsetIdx := len(args) + 1
@@ -120,7 +120,7 @@ func (s *Store) ListEmployees(
 	args = append(args, page.Offset, page.Limit)
 
 	query := `SELECT p.PEFINR, p.PENR, p.PEGUELTIG_AB, COALESCE(p.PEVNAME, ''), COALESCE(p.PENAME, ''),
-	                 COALESCE(p.PEEMAIL, ''), p.PEAKTIV, p.PEEIN, p.PEAUS, p.PEGEB,
+	                 COALESCE(p.PEMAIL, ''), p.PEAKTIV, p.PEEIN, p.PEAUS, p.PEGEB,
 	                 COALESCE(p.PEABT, ''), COALESCE(p.PEKST, ''), COALESCE(p.PEGRP, ''),
 	                 COALESCE(p.PEAUSWEIS, ''), COALESCE(p.PETERMINAL, ''),
 	                 COALESCE(p.PETARIF, 0), COALESCE(p.PEUG, 0), COALESCE(p.PEFEIER, 0)
@@ -165,7 +165,7 @@ func (s *Store) UpsertEmployeeSlice(ctx context.Context, tx Executor, emp domain
 
 	const upd = `
 		UPDATE PERSONAL
-		SET PEVNAME = @p4, PENAME = @p5, PEEMAIL = @p6, PEAKTIV = @p7,
+		SET PEVNAME = @p4, PENAME = @p5, PEMAIL = @p6, PEAKTIV = @p7,
 		    PEEIN = @p8, PEAUS = @p9, PEGEB = @p10,
 		    PEABT = @p11, PEKST = @p12, PEGRP = @p13,
 		    PEAUSWEIS = @p14, PETERMINAL = @p15,
@@ -193,7 +193,7 @@ func (s *Store) UpsertEmployeeSlice(ctx context.Context, tx Executor, emp domain
 
 	const ins = `
 		INSERT INTO PERSONAL (
-			PEFINR, PENR, PEGUELTIG_AB, PEVNAME, PENAME, PEEMAIL, PEAKTIV,
+			PEFINR, PENR, PEGUELTIG_AB, PEVNAME, PENAME, PEMAIL, PEAKTIV,
 			PEEIN, PEAUS, PEGEB, PEABT, PEKST, PEGRP, PEAUSWEIS, PETERMINAL,
 			PETARIF, PEUG, PEFEIER
 		) VALUES (

@@ -237,6 +237,12 @@ func serveApp(ctx context.Context, logger *slog.Logger, cfg config.Config) error
 	}
 	defer func() { _ = handle.Close() }()
 
+	archiveHandle, closeArchive, err := openArchiveDB(ctx, cfg)
+	if err != nil {
+		return err
+	}
+	defer closeArchive()
+
 	st, err := store.New(handle)
 	if err != nil {
 		return fmt.Errorf("init store: %w", err)
@@ -271,6 +277,7 @@ func serveApp(ctx context.Context, logger *slog.Logger, cfg config.Config) error
 		Logger:     logger,
 		Auditor:    auditor,
 		DB:         handle,
+		ArchiveDB:  archiveHandle,
 		Store:      st,
 		Sessions:   sessions,
 		OIDC:       oidcHandler,
@@ -388,6 +395,17 @@ func initAuthHandlers(
 		_ = verifier.Close()
 	}
 	return oidcHandler, auth.NewSPNEGOHandler(verifier, authorizer, sessions, time.Now), cleanup, nil
+}
+
+func openArchiveDB(ctx context.Context, cfg config.Config) (*db.Handle, func(), error) {
+	if cfg.Storage.Mode != config.StorageModeMSSQLSync || strings.TrimSpace(cfg.Storage.SQLite.Path) == "" {
+		return nil, func() {}, nil
+	}
+	h, err := db.OpenSQLite(ctx, cfg.Storage.SQLite)
+	if err != nil {
+		return nil, nil, fmt.Errorf("open archive sqlite: %w", err)
+	}
+	return h, func() { _ = h.Close() }, nil
 }
 
 func openPrimaryDB(ctx context.Context, cfg config.Config) (*db.Handle, error) {
