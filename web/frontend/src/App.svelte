@@ -3,6 +3,7 @@
   import CommandPalette from './lib/components/CommandPalette.svelte';
   import DataTable from './lib/components/DataTable.svelte';
   import DetailPane from './lib/components/DetailPane.svelte';
+  import KintaiLogo from './lib/components/KintaiLogo.svelte';
   import MobileNav from './lib/components/MobileNav.svelte';
   import Sidebar from './lib/components/Sidebar.svelte';
   import StatusBadge from './lib/components/StatusBadge.svelte';
@@ -158,15 +159,21 @@
       class="flex items-center justify-between gap-2 px-4 py-2.5 border-b"
       style="background-color: var(--bg-main); border-color: var(--border-color);"
     >
-      <button
-        type="button"
-        onclick={() => (paletteOpen = true)}
-        class="inline-flex items-center gap-2 rounded-lg border px-3 py-1.5 text-xs"
-        style="border-color: var(--border-color); color: var(--text-muted);"
-      >
-        <Search size={14} />
-        <span>{i18n.t('action.search')}</span>
-      </button>
+      <div class="flex items-center gap-2">
+        <div class="flex md:hidden items-center gap-1.5 mr-1">
+          <KintaiLogo size={26} />
+          <span class="text-sm font-bold tracking-tight">{i18n.t('app.title')}</span>
+        </div>
+        <button
+          type="button"
+          onclick={() => (paletteOpen = true)}
+          class="inline-flex items-center gap-2 rounded-lg border px-3 py-1.5 text-xs"
+          style="border-color: var(--border-color); color: var(--text-muted);"
+        >
+          <Search size={14} />
+          <span>{i18n.t('action.search')}</span>
+        </button>
+      </div>
 
       <div class="flex items-center gap-2">
         <span class="inline-flex items-center gap-1 text-xs" style="color: var(--text-muted);">
