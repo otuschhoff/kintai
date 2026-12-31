@@ -161,3 +161,7 @@ linters:
           deny:
             - pkg: "io/ioutil"
               desc: "Deprecated; use io and os packages"
+            - pkg: "github.com/jcmturner/gokrb5"
+              desc: "Use github.com/otuschhoff/adkit (otuschhoff/gokrb5/v9) instead of jcmturner/gokrb5"
+            - pkg: "github.com/microsoft/go-mssqldb/integratedauth/krb5"
+              desc: "Pulls in jcmturner/gokrb5/v8; use kintai's adkit-backed db/krb5_adkit.go provider"

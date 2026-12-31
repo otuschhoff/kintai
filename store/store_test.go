@@ -196,3 +196,93 @@ func TestLeaveAttendanceAndHRAdminRepositories(t *testing.T) {
 		t.Fatalf("EnqueueDigestNotification: %v", err)
 	}
 }
+
+func TestReferenceCacheBookingDaysAndLookupRepositories(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st := newTestStore(t)
+
+	const seed = `
+INSERT INTO BSCHLUESSEL VALUES ('UG','Vacation','G','U','U',0,1), ('MW','Mobile','F','I','ZH',0,0);
+INSERT INTO FEHLGRUENDE VALUES ('B5','HAF'), ('B6','MW');
+INSERT INTO TAGESPLAENE VALUES (1, '2025-01-01', 'Std 8h', '08:00', 1, 2, 0, 0);
+INSERT INTO FEIERTAGE VALUES (1, '2026-05-01', 'Labour Day', 0);
+INSERT INTO EINSTELLUNGEN VALUES ('Terminal', 'UrlaubBlock', 'True');
+INSERT INTO WEBBENUTZER VALUES (10, 1, 101, 'alice@corp.example.com', 1, 44);
+INSERT INTO URLAUBSGRUPPENBEZ VALUES (17, 'DE 30d', '3103');
+INSERT INTO URLAUBSGRUPPEN VALUES (17, 1, 0, 30, 0), (17, 97, 1, 1, 0);
+INSERT INTO AZGBEARBEITUNGEN VALUES (1, 101, '2026-06-10', '2026-06-10 19:30:00');
+`
+	if _, execErr := st.Handle().Writer().ExecContext(ctx, seed); execErr != nil {
+		t.Fatalf("seed reference data: %v", execErr)
+	}
+
+	keys1, err := st.ListBookingKeysCached(ctx, nil)
+	if err != nil || len(keys1) != 2 {
+		t.Fatalf("ListBookingKeysCached = (%d, %v), want 2", len(keys1), err)
+	}
+	st.InvalidateReferenceCache()
+	keys2, err := st.ListBookingKeysCached(ctx, nil)
+	if err != nil || len(keys2) != 2 {
+		t.Fatalf("ListBookingKeysCached after invalidate = (%d, %v)", len(keys2), err)
+	}
+
+	reasons, err := st.ListReasonCodeMap(ctx, nil)
+	if err != nil || reasons["B6"] != "MW" {
+		t.Fatalf("ListReasonCodeMap = (%+v, %v)", reasons, err)
+	}
+	dp, err := st.GetDayPlan(ctx, nil, 1, time.Date(2026, time.June, 1, 0, 0, 0, 0, time.UTC))
+	if err != nil || dp.Target != 480 || !dp.HasTarget {
+		t.Fatalf("GetDayPlan = (%+v, %v)", dp, err)
+	}
+	hols, err := st.ListHolidays(ctx, nil, 1, time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC), time.Date(2026, time.December, 31, 0, 0, 0, 0, time.UTC))
+	if err != nil || len(hols) != 1 || hols[0].Name != "Labour Day" {
+		t.Fatalf("ListHolidays = (%+v, %v)", hols, err)
+	}
+	val, err := st.GetSetting(ctx, nil, "Terminal", "UrlaubBlock")
+	if err != nil || val != "True" {
+		t.Fatalf("GetSetting = (%q, %v)", val, err)
+	}
+	wu, err := st.GetWebUserByUsername(ctx, nil, "ALICE@corp.example.com")
+	if err != nil || wu.ID != 10 || !wu.Active {
+		t.Fatalf("GetWebUserByUsername = (%+v, %v)", wu, err)
+	}
+	vg, err := st.GetVacationGroup(ctx, nil, 17)
+	if err != nil || !vg.Expiry.Active || len(vg.Rules) != 2 {
+		t.Fatalf("GetVacationGroup = (%+v, %v)", vg, err)
+	}
+}
+
+func TestBookingDaySaveAndErrorQueries(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st := newTestStore(t)
+
+	if _, execErr := st.Handle().Writer().ExecContext(ctx,
+		`INSERT INTO AZGBEARBEITUNGEN VALUES (1, 101, '2026-06-10', '2026-06-10 19:30:00')`,
+	); execErr != nil {
+		t.Fatalf("seed azg: %v", execErr)
+	}
+
+	empKey := domain.EmployeeKey{CompanyID: 1, EmployeeNo: 101}
+	day := time.Date(2026, time.June, 10, 0, 0, 0, 0, time.UTC)
+	if saveErr := st.SaveBookingDay(ctx, nil, domain.BookingDay{
+		Employee: empKey, Date: day, DayPlanID: 1, Target: 480, Actual: 450, BreakTotal: 30, Balance: -30, ErrorCode: 2,
+		Intervals: []domain.BookingInterval{{SeqNo: 1, CalcIn: "08:00", CalcOut: "16:00", Actual: 480, BookingCode: "A"}},
+		Breaks:    []domain.Break{{SeqNo: 1, FromHHMM: "12:00", ToHHMM: "12:30", Duration: 30}},
+	}, "hr / 2026-06-10"); saveErr != nil {
+		t.Fatalf("SaveBookingDay: %v", saveErr)
+	}
+	gotDay, err := st.GetBookingDay(ctx, nil, empKey, day)
+	if err != nil || len(gotDay.Intervals) != 1 || len(gotDay.Breaks) != 1 || gotDay.ErrorCode != 2 {
+		t.Fatalf("GetBookingDay = (%+v, %v)", gotDay, err)
+	}
+	errDays, err := st.ListBookingErrorDays(ctx, nil, day.AddDate(0, 0, -1), day.AddDate(0, 0, 1), store.PageRequest{Limit: 10})
+	if err != nil || len(errDays) != 1 {
+		t.Fatalf("ListBookingErrorDays = (%d, %v)", len(errDays), err)
+	}
+	azg, err := st.ListAZGAlerts(ctx, nil, day.AddDate(0, 0, -1), day.AddDate(0, 0, 1), store.PageRequest{Limit: 10})
+	if err != nil || len(azg) != 1 {
+		t.Fatalf("ListAZGAlerts = (%d, %v)", len(azg), err)
+	}
+}

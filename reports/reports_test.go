@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -128,18 +129,25 @@ func TestWriteExportCSVJSONXLSXAndFormulaSanitization(t *testing.T) {
 }
 
 type fakePDFSender struct {
-	sent []ztclient.Message
+	mu      sync.Mutex
+	sent    []ztclient.Message
+	panicOn string
 }
 
 func (f *fakePDFSender) Send(_ context.Context, msg ztclient.Message) (ztclient.Result, error) {
+	if f.panicOn != "" && len(msg.Recipients) > 0 && msg.Recipients[0] == f.panicOn {
+		panic("simulated sender panic")
+	}
+	f.mu.Lock()
 	f.sent = append(f.sent, msg)
+	f.mu.Unlock()
 	return ztclient.Result{}, nil
 }
 
-func TestSendBatchPDFEmails(t *testing.T) {
+func TestSendBatchPDFEmailsAndPanicRecovery(t *testing.T) {
 	t.Parallel()
 
-	sender := &fakePDFSender{}
+	sender := &fakePDFSender{panicOn: "panic@corp.example.com"}
 	var auditBuf bytes.Buffer
 	hr := auth.Identity{Principal: "hr@corp.example.com", Role: auth.RoleHR}
 	res, err := reports.SendBatchPDFEmails(context.Background(), hr, "kintai@corp.example.com", sender, audit.New(&auditBuf), []reports.BatchPDFItem{
@@ -150,8 +158,22 @@ func TestSendBatchPDFEmails(t *testing.T) {
 			Filename:       "timesheet-2026-12.pdf",
 			PDFBytes:       []byte("%PDF-1.4 sample"),
 		},
+		{
+			RecipientEmail: "panic@corp.example.com",
+			Subject:        "Panic test",
+			Body:           "Triggers panic",
+			Filename:       "panic.pdf",
+			PDFBytes:       []byte("%PDF-1.4 sample"),
+		},
+		{
+			RecipientEmail: "bad-address",
+			Subject:        "Invalid",
+			Body:           "Invalid",
+			Filename:       "bad.pdf",
+			PDFBytes:       []byte("%PDF-1.4 sample"),
+		},
 	})
-	if err != nil || res.Sent != 1 || res.Failed != 0 || len(sender.sent) != 1 {
+	if err != nil || res.Sent != 1 || res.Failed != 2 || len(sender.sent) != 1 {
 		t.Fatalf("SendBatchPDFEmails = (%+v, %v)", res, err)
 	}
 	raw := string(sender.sent[0].Data)

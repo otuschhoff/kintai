@@ -11,6 +11,7 @@ import (
 	"io"
 	"math/big"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -89,18 +90,39 @@ type jwtHeader struct {
 	Kid string `json:"kid"`
 }
 
+// audienceList decodes an RFC 7519 §4.1.3 "aud" claim whether encoded as a single string or string array.
+type audienceList []string
+
+func (a *audienceList) UnmarshalJSON(data []byte) error {
+	var single string
+	if err := json.Unmarshal(data, &single); err == nil {
+		*a = audienceList{single}
+		return nil
+	}
+	var multi []string
+	if err := json.Unmarshal(data, &multi); err != nil {
+		return fmt.Errorf("%w: invalid aud claim", ErrInvalidToken)
+	}
+	*a = audienceList(multi)
+	return nil
+}
+
+func (a audienceList) Contains(target string) bool {
+	return slices.Contains(a, target)
+}
+
 type oidcClaims struct {
-	Issuer            string   `json:"iss"`
-	Subject           string   `json:"sub"`
-	Audience          string   `json:"aud"`
-	ExpiresAt         int64    `json:"exp"`
-	NotBefore         int64    `json:"nbf"`
-	Nonce             string   `json:"nonce"`
-	PreferredUsername string   `json:"preferred_username"`
-	Email             string   `json:"email"`
-	Name              string   `json:"name"`
-	Groups            []string `json:"groups"`
-	Roles             []string `json:"roles"`
+	Issuer            string       `json:"iss"`
+	Subject           string       `json:"sub"`
+	Audience          audienceList `json:"aud"`
+	ExpiresAt         int64        `json:"exp"`
+	NotBefore         int64        `json:"nbf"`
+	Nonce             string       `json:"nonce"`
+	PreferredUsername string       `json:"preferred_username"`
+	Email             string       `json:"email"`
+	Name              string       `json:"name"`
+	Groups            []string     `json:"groups"`
+	Roles             []string     `json:"roles"`
 }
 
 type jwksDocument struct {
@@ -162,7 +184,7 @@ func (v *OIDCValidator) validateClaims(c oidcClaims, expectedNonce string) (Iden
 	if strings.TrimRight(c.Issuer, "/") != v.issuer {
 		return Identity{}, fmt.Errorf("%w: issuer mismatch", ErrInvalidToken)
 	}
-	if c.Audience != v.audience {
+	if !c.Audience.Contains(v.audience) {
 		return Identity{}, fmt.Errorf("%w: audience mismatch", ErrInvalidToken)
 	}
 	if c.ExpiresAt == 0 || now.After(time.Unix(c.ExpiresAt, 0).Add(jwtClockSkew)) {

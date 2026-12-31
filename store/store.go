@@ -8,7 +8,10 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"sync"
 	"time"
+
+	"golang.org/x/sync/singleflight"
 
 	"github.com/otuschhoff/kintai/db"
 	"github.com/otuschhoff/kintai/domain"
@@ -30,6 +33,7 @@ const (
 	pageOffsetParam3  = 3
 	pageLimitParam4   = 4
 	pageLimitIdxDelta = 2
+	refCacheTTL       = 5 * time.Minute
 )
 
 // Executor is satisfied by both [*sql.DB] and [*sql.Tx] for transactional composability.
@@ -62,9 +66,15 @@ func (p PageRequest) Normalized() PageRequest {
 	return out
 }
 
-// Store owns the shared [*db.Handle] and provides dialect-aware SQL repositories.
+// Store owns the shared [*db.Handle], provides dialect-aware SQL repositories,
+// and maintains a singleflight-coalesced TTL cache for slow-moving reference tables.
 type Store struct {
 	h *db.Handle
+
+	refSF      singleflight.Group
+	refMu      sync.RWMutex
+	bkCache    []domain.BookingKey
+	bkCacheExp time.Time
 }
 
 // New constructs a [Store] backed by h.

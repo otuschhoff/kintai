@@ -478,7 +478,7 @@ func isOwnerOrHR(actor auth.Identity, owner domain.EmployeeKey) bool {
 }
 
 func (s *Service) lookupBookingKey(ctx context.Context, code string) (domain.BookingKey, error) {
-	keys, err := s.st.ListBookingKeys(ctx, nil)
+	keys, err := s.st.ListBookingKeysCached(ctx, nil)
 	if err != nil {
 		return domain.BookingKey{}, fmt.Errorf("load booking keys: %w", err)
 	}

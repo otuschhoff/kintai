@@ -289,6 +289,12 @@ func serveApp(ctx context.Context, logger *slog.Logger, cfg config.Config) error
 
 	errCh := make(chan error, 1)
 	go func() {
+		defer func() {
+			if rec := recover(); rec != nil {
+				logger.ErrorContext(ctx, "http server goroutine panic recovered", "panic", rec, "stack", string(debug.Stack()))
+				errCh <- fmt.Errorf("http server panic: %v", rec)
+			}
+		}()
 		logger.InfoContext(ctx, "kintai server listening", "addr", cfg.Server.ListenAddr, "tls", !cfg.Server.AllowInsecureHTTP)
 		if cfg.Server.AllowInsecureHTTP {
 			errCh <- httpSrv.ListenAndServe()

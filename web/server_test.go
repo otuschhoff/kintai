@@ -310,3 +310,65 @@ func TestDefaultServerIsReadOnlyAndAllowsReports(t *testing.T) {
 		t.Fatalf("read-only POST /api/v1/export got %d, want 200", rec.Code)
 	}
 }
+
+func TestWebEndpointMatrixAndTrailingJSONRejection(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	srv, sessions := newTestServer(t)
+
+	hrSess, err := sessions.Create(auth.Identity{
+		Principal: "hr@corp.example.com", Role: auth.RoleHR, CompanyID: 1, EmployeeNo: 10, WebUserID: 10,
+	})
+	if err != nil {
+		t.Fatalf("create hr session: %v", err)
+	}
+
+	// Trailing JSON garbage must be rejected with 400 Bad Request.
+	req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/api/v1/clock", strings.NewReader(`{"action":"B1"}{"extra":1}`))
+	req.AddCookie(authCookie(sessions, hrSess.ID))
+	req.Header.Set(auth.HeaderCSRF, hrSess.CSRFToken)
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("trailing JSON got %d, want 400", rec.Code)
+	}
+
+	// Verify read endpoints across Employee & HR tiers return 200 OK.
+	for _, path := range []string{
+		"/api/v1/me",
+		"/api/v1/dashboard",
+		"/api/v1/timesheet/2026/6",
+		"/api/v1/calendar/2026",
+		"/api/v1/presence",
+		"/api/v1/leave/balance/2026",
+		"/api/v1/leave/project/2026?days=5.5",
+		"/api/v1/hr/employees",
+		"/api/v1/hr/booking-errors",
+		"/api/v1/hr/azg-alerts",
+	} {
+		r := httptest.NewRequestWithContext(ctx, http.MethodGet, path, http.NoBody)
+		r.AddCookie(authCookie(sessions, hrSess.ID))
+		w := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(w, r)
+		if w.Code != http.StatusOK {
+			t.Fatalf("GET %s got %d (%s), want 200", path, w.Code, w.Body.String())
+		}
+	}
+
+	// Logout clears session and subsequent /api/v1/me returns 401.
+	logoutReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/auth/logout", http.NoBody)
+	logoutReq.AddCookie(authCookie(sessions, hrSess.ID))
+	logoutReq.Header.Set(auth.HeaderCSRF, hrSess.CSRFToken)
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, logoutReq)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("logout got %d, want 204", rec.Code)
+	}
+	meReq := httptest.NewRequestWithContext(ctx, http.MethodGet, "/api/v1/me", http.NoBody)
+	meReq.AddCookie(authCookie(sessions, hrSess.ID))
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, meReq)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("after logout /api/v1/me got %d, want 401", rec.Code)
+	}
+}

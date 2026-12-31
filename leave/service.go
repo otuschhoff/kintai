@@ -77,7 +77,7 @@ func (s *Service) Recalculate(
 		return CalculationResult{}, fmt.Errorf("load calendar entries: %w", err)
 	}
 
-	bkList, err := s.st.ListBookingKeys(ctx, tx)
+	bkList, err := s.st.ListBookingKeysCached(ctx, tx)
 	if err != nil {
 		return CalculationResult{}, fmt.Errorf("load booking keys: %w", err)
 	}

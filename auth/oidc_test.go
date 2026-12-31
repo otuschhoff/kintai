@@ -103,18 +103,50 @@ func TestOIDCPKCEAndVerifyIDToken(t *testing.T) {
 	if _, err := validator.VerifyIDToken(context.Background(), validJWT, "wrong-nonce"); !errors.Is(err, auth.ErrInvalidToken) {
 		t.Fatalf("expected ErrInvalidToken for wrong nonce, got %v", err)
 	}
+	verifyOIDCEdgeCases(t, validator, privKey, now)
+}
 
-	// Expired token rejected.
+func verifyOIDCEdgeCases(t *testing.T, validator *auth.OIDCValidator, privKey *rsa.PrivateKey, now time.Time) {
+	t.Helper()
+
 	expiredJWT := signTestJWT(t, privKey, "key-1", map[string]any{
-		"iss":    "https://login.example.com/tenant/v2.0",
-		"aud":    "kintai-client",
-		"sub":    "sub-123",
-		"nonce":  "nonce-xyz",
-		"exp":    now.Add(-5 * time.Minute).Unix(),
+		"iss": "https://login.example.com/tenant/v2.0", "aud": "kintai-client",
+		"sub": "sub-123", "nonce": "nonce-xyz", "exp": now.Add(-5 * time.Minute).Unix(),
 		"groups": []string{"grp-emp"},
 	})
 	if _, err := validator.VerifyIDToken(context.Background(), expiredJWT, "nonce-xyz"); !errors.Is(err, auth.ErrInvalidToken) {
 		t.Fatalf("expected ErrInvalidToken for expired token, got %v", err)
+	}
+
+	multiAudJWT := signTestJWT(t, privKey, "key-1", map[string]any{
+		"iss": "https://login.example.com/tenant/v2.0", "aud": []string{"other-app", "kintai-client"},
+		"sub": "sub-123", "preferred_username": "alice@corp.example.com", "nonce": "nonce-xyz",
+		"exp": now.Add(10 * time.Minute).Unix(), "groups": []string{"grp-emp"},
+	})
+	if id, err := validator.VerifyIDToken(context.Background(), multiAudJWT, "nonce-xyz"); err != nil || id.Role != auth.RoleEmployee {
+		t.Fatalf("RFC 7519 array aud got (%+v, %v), want RoleEmployee", id, err)
+	}
+
+	futureNbfJWT := signTestJWT(t, privKey, "key-1", map[string]any{
+		"iss": "https://login.example.com/tenant/v2.0", "aud": "kintai-client",
+		"sub": "sub-123", "nbf": now.Add(5 * time.Minute).Unix(), "exp": now.Add(10 * time.Minute).Unix(),
+		"groups": []string{"grp-emp"},
+	})
+	if _, err := validator.VerifyIDToken(context.Background(), futureNbfJWT, ""); !errors.Is(err, auth.ErrInvalidToken) {
+		t.Fatalf("expected ErrInvalidToken for future nbf, got %v", err)
+	}
+	noRoleJWT := signTestJWT(t, privKey, "key-1", map[string]any{
+		"iss": "https://login.example.com/tenant/v2.0", "aud": "kintai-client",
+		"sub": "sub-123", "exp": now.Add(10 * time.Minute).Unix(), "groups": []string{"unmapped-group"},
+	})
+	if _, err := validator.VerifyIDToken(context.Background(), noRoleJWT, ""); !errors.Is(err, auth.ErrForbidden) {
+		t.Fatalf("expected ErrForbidden for unmapped groups, got %v", err)
+	}
+	unknownKidJWT := signTestJWT(t, privKey, "unknown-kid", map[string]any{
+		"iss": "https://login.example.com/tenant/v2.0", "aud": "kintai-client", "exp": now.Add(10 * time.Minute).Unix(),
+	})
+	if _, err := validator.VerifyIDToken(context.Background(), unknownKidJWT, ""); !errors.Is(err, auth.ErrInvalidToken) {
+		t.Fatalf("expected ErrInvalidToken for unknown kid, got %v", err)
 	}
 }
 

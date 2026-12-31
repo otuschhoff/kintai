@@ -7,8 +7,11 @@ import (
 
 	"github.com/otuschhoff/kintai/auth"
 	"github.com/otuschhoff/kintai/domain"
+	"github.com/otuschhoff/kintai/internal/textutil"
 	"github.com/otuschhoff/kintai/reports"
 )
+
+const maxFilenameRunes = 64
 
 func (s *Server) registerReportRoutes(mux *http.ServeMux) {
 	mux.Handle("POST /api/v1/reports/pdf", s.guard(auth.RoleEmployee, http.HandlerFunc(s.handleRenderPDF)))
@@ -41,8 +44,9 @@ func (s *Server) handleRenderPDF(w http.ResponseWriter, r *http.Request) {
 		writeDomainError(w, err)
 		return
 	}
+	safeName := strings.ReplaceAll(textutil.SanitizeSingleLine(string(body.ReportType), maxFilenameRunes), `"`, "")
 	w.Header().Set("Content-Type", "application/pdf")
-	w.Header().Set("Content-Disposition", "inline; filename=\""+string(body.ReportType)+".pdf\"")
+	w.Header().Set("Content-Disposition", `inline; filename="`+safeName+`.pdf"`)
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(pdfBytes) //nolint:gosec // G705: binary PDF output served with Content-Type: application/pdf and X-Content-Type-Options: nosniff
 }

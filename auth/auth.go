@@ -6,6 +6,7 @@ package auth
 import (
 	"context"
 	"net/http"
+	"net/url"
 	"strings"
 )
 
@@ -192,15 +193,9 @@ func Guard(sessions *SessionStore, minRole Role, spnegoEnabled bool, next http.H
 			http.Error(w, ErrUnauthenticated.Error(), http.StatusUnauthorized)
 			return
 		}
-		if isMutatingMethod(r.Method) {
-			if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {
-				http.Error(w, ErrCSRFViolation.Error(), http.StatusForbidden)
-				return
-			}
-			if !sessions.ValidateCSRF(sess, r.Header.Get(HeaderCSRF)) {
-				http.Error(w, ErrCSRFViolation.Error(), http.StatusForbidden)
-				return
-			}
+		if isMutatingMethod(r.Method) && !checkMutationCSRF(sessions, sess, r) {
+			http.Error(w, ErrCSRFViolation.Error(), http.StatusForbidden)
+			return
 		}
 		if !sess.Identity.Role.AtLeast(minRole) {
 			http.Error(w, ErrForbidden.Error(), http.StatusForbidden)
@@ -208,6 +203,28 @@ func Guard(sessions *SessionStore, minRole Role, spnegoEnabled bool, next http.H
 		}
 		next.ServeHTTP(w, r.WithContext(WithIdentity(r.Context(), sess.Identity)))
 	})
+}
+
+func checkMutationCSRF(sessions *SessionStore, sess Session, r *http.Request) bool {
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {
+		return false
+	}
+	if !isOriginAllowed(r) {
+		return false
+	}
+	return sessions.ValidateCSRF(sess, r.Header.Get(HeaderCSRF))
+}
+
+func isOriginAllowed(r *http.Request) bool {
+	rawOrigin := strings.TrimSpace(r.Header.Get("Origin"))
+	if rawOrigin == "" {
+		return true
+	}
+	u, err := url.Parse(rawOrigin)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	return strings.EqualFold(u.Host, strings.TrimSpace(r.Host))
 }
 
 func isMutatingMethod(method string) bool {

@@ -95,6 +95,17 @@ func TestRolePrecedenceAndGuardMiddleware(t *testing.T) {
 		t.Fatalf("cross-site POST got %d, want 403", rec.Code)
 	}
 
+	// 4b. Mutating POST with mismatched Origin -> 403 even with valid CSRF header.
+	req = httptest.NewRequestWithContext(ctx, http.MethodPost, "https://kintai.corp.example.com/api/v1/approvals", http.NoBody)
+	req.AddCookie(testCookie(store.CookieName(), sess.ID))
+	req.Header.Set(auth.HeaderCSRF, sess.CSRFToken)
+	req.Header.Set("Origin", "https://evil.example.net")
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("mismatched Origin POST got %d, want 403", rec.Code)
+	}
+
 	// 5. Mutating POST with valid CSRF -> 200.
 	req = httptest.NewRequestWithContext(ctx, http.MethodPost, "/api/v1/approvals", http.NoBody)
 	req.AddCookie(testCookie(store.CookieName(), sess.ID))

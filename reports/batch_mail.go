@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/mail"
 	"strings"
+	"sync"
 	"time"
 
 	ztclient "github.com/otuschhoff/ztmail/client"
@@ -19,11 +20,12 @@ import (
 )
 
 const (
-	batchMailTimeout  = 15 * time.Second
-	mimeBoundary      = "kintai-pdf-report-boundary-v1"
-	b64LineWidth      = 76
-	maxMailHeaderSize = 200
-	maxMailBodySize   = 2048
+	batchMailTimeout    = 15 * time.Second
+	maxBatchMailWorkers = 4
+	mimeBoundary        = "kintai-pdf-report-boundary-v1"
+	b64LineWidth        = 76
+	maxMailHeaderSize   = 200
+	maxMailBodySize     = 2048
 )
 
 // BatchPDFItem represents one rendered PDF report to email to an employee.
@@ -60,17 +62,38 @@ func SendBatchPDFEmails(
 	}
 
 	var res BatchMailResult
-	for _, item := range items {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return res, fmt.Errorf("batch pdf mail canceled: %w", ctxErr)
-		}
-		if err := sendOnePDF(ctx, from, sender, item); err != nil {
-			res.Failed++
-			res.Errors = append(res.Errors, err.Error())
-			continue
-		}
-		res.Sent++
+	if len(items) == 0 {
+		return res, nil
 	}
+
+	workerCount := min(maxBatchMailWorkers, len(items))
+	jobs := make(chan BatchPDFItem, len(items))
+	for _, it := range items {
+		jobs <- it
+	}
+	close(jobs)
+
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	for range workerCount {
+		wg.Go(func() {
+			for item := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				err := sendOnePDFSafe(ctx, from, sender, item)
+				mu.Lock()
+				if err != nil {
+					res.Failed++
+					res.Errors = append(res.Errors, err.Error())
+				} else {
+					res.Sent++
+				}
+				mu.Unlock()
+			}
+		})
+	}
+	wg.Wait()
 
 	if auditor != nil {
 		auditor.Record(ctx, audit.Event{
@@ -82,7 +105,23 @@ func SendBatchPDFEmails(
 			Detail:  fmt.Sprintf("sent=%d failed=%d", res.Sent, res.Failed),
 		})
 	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return res, fmt.Errorf("batch pdf mail canceled: %w", ctxErr)
+	}
 	return res, nil
+}
+
+func sendOnePDFSafe(ctx context.Context, from string, sender notify.MailSender, item BatchPDFItem) error {
+	var sendErr error
+	func() {
+		defer func() {
+			if rec := recover(); rec != nil {
+				sendErr = fmt.Errorf("panic sending pdf to %s: %v", item.RecipientEmail, rec)
+			}
+		}()
+		sendErr = sendOnePDF(ctx, from, sender, item)
+	}()
+	return sendErr
 }
 
 func sendOnePDF(ctx context.Context, from string, sender notify.MailSender, item BatchPDFItem) error {

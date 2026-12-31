@@ -184,20 +184,22 @@ func (s *Server) handleHRAZGAlerts(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, alerts)
 }
 
+const isoDateLayout = "2006-01-02"
+
 func parseDateRangeAndPage(r *http.Request) (time.Time, time.Time, store.PageRequest, error) {
 	q := r.URL.Query()
 	now := time.Now().UTC()
 	from := now.AddDate(0, -1, 0)
 	to := now
 	if raw := q.Get("from"); raw != "" {
-		parsed, err := time.Parse("2006-01-02", raw)
+		parsed, err := time.Parse(isoDateLayout, raw)
 		if err != nil {
 			return time.Time{}, time.Time{}, store.PageRequest{}, domain.ValidationError{Field: "from", Reason: "expected YYYY-MM-DD"}
 		}
 		from = parsed
 	}
 	if raw := q.Get("to"); raw != "" {
-		parsed, err := time.Parse("2006-01-02", raw)
+		parsed, err := time.Parse(isoDateLayout, raw)
 		if err != nil {
 			return time.Time{}, time.Time{}, store.PageRequest{}, domain.ValidationError{Field: "to", Reason: "expected YYYY-MM-DD"}
 		}

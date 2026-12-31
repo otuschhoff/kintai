@@ -11,6 +11,53 @@ import (
 	"github.com/otuschhoff/kintai/domain"
 )
 
+// InvalidateReferenceCache clears cached reference-table snapshots (such as BSCHLUESSEL).
+func (s *Store) InvalidateReferenceCache() {
+	s.refMu.Lock()
+	s.bkCache = nil
+	s.bkCacheExp = time.Time{}
+	s.refMu.Unlock()
+}
+
+// ListBookingKeysCached returns BSCHLUESSEL rows from a singleflight-coalesced TTL cache
+// (bypassing the cache when tx != nil to preserve transaction isolation).
+func (s *Store) ListBookingKeysCached(ctx context.Context, tx Executor) ([]domain.BookingKey, error) {
+	if tx != nil {
+		return s.ListBookingKeys(ctx, tx)
+	}
+	now := time.Now().UTC()
+	s.refMu.RLock()
+	if len(s.bkCache) > 0 && now.Before(s.bkCacheExp) {
+		out := make([]domain.BookingKey, len(s.bkCache))
+		copy(out, s.bkCache)
+		s.refMu.RUnlock()
+		return out, nil
+	}
+	s.refMu.RUnlock()
+
+	val, err, _ := s.refSF.Do("bschluesse", func() (any, error) {
+		keys, loadErr := s.ListBookingKeys(ctx, nil)
+		if loadErr != nil {
+			return nil, loadErr
+		}
+		s.refMu.Lock()
+		s.bkCache = keys
+		s.bkCacheExp = time.Now().UTC().Add(refCacheTTL)
+		s.refMu.Unlock()
+		return keys, nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("cached list BSCHLUESSEL: %w", err)
+	}
+	keys, ok := val.([]domain.BookingKey)
+	if !ok {
+		return nil, nil
+	}
+	out := make([]domain.BookingKey, len(keys))
+	copy(out, keys)
+	return out, nil
+}
+
 // ListBookingKeys returns all configured booking keys from BSCHLUESSEL.
 func (s *Store) ListBookingKeys(ctx context.Context, tx Executor) ([]domain.BookingKey, error) {
 	const q = `

@@ -530,7 +530,7 @@ func (s *Service) loadFlextimeTotal(ctx context.Context, emp domain.EmployeeKey,
 }
 
 func (s *Service) loadBookingKeyMap(ctx context.Context) (map[string]domain.BookingKey, error) {
-	list, err := s.st.ListBookingKeys(ctx, nil)
+	list, err := s.st.ListBookingKeysCached(ctx, nil)
 	if err != nil {
 		return nil, fmt.Errorf("load booking keys: %w", err)
 	}

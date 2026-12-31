@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"runtime/debug"
@@ -212,6 +213,10 @@ func (s *Server) decodeJSON(w http.ResponseWriter, r *http.Request, dst any) err
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(dst); err != nil {
 		return fmt.Errorf("%w: invalid json body: %w", domain.ErrValidation, err)
+	}
+	var trailing struct{}
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return fmt.Errorf("%w: unexpected trailing data after json body", domain.ErrValidation)
 	}
 	return nil
 }
