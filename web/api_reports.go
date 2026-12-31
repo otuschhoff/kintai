@@ -35,10 +35,7 @@ func (s *Server) handleRenderPDF(w http.ResponseWriter, r *http.Request) {
 		writeDomainError(w, err)
 		return
 	}
-	locale := strings.TrimSpace(body.Locale)
-	if locale == "" {
-		locale = r.URL.Query().Get("locale")
-	}
+	locale := ResolveRequestLocale(r, body.Locale)
 	pdfBytes, err := s.deps.PDF.RenderBytes(r.Context(), body.ReportType, locale, body.Data)
 	if err != nil {
 		writeDomainError(w, err)
@@ -46,6 +43,8 @@ func (s *Server) handleRenderPDF(w http.ResponseWriter, r *http.Request) {
 	}
 	safeName := strings.ReplaceAll(textutil.SanitizeSingleLine(string(body.ReportType), maxFilenameRunes), `"`, "")
 	w.Header().Set("Content-Type", "application/pdf")
+	w.Header().Set("Content-Language", locale)
+	w.Header().Set("Vary", "Accept-Language")
 	w.Header().Set("Content-Disposition", `inline; filename="`+safeName+`.pdf"`)
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(pdfBytes) //nolint:gosec // G705: binary PDF output served with Content-Type: application/pdf and X-Content-Type-Options: nosniff

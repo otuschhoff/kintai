@@ -1,4 +1,5 @@
 export type Locale = 'en' | 'de';
+export type LocalePreference = 'auto' | Locale;
 
 const STORAGE_KEY = 'kintai.locale';
 
@@ -63,19 +64,65 @@ const MESSAGES: Record<Locale, Record<string, string>> = {
   }
 };
 
-function readStoredLocale(): Locale {
-  if (typeof localStorage !== 'undefined') {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (raw === 'en' || raw === 'de') return raw;
+function parseLocaleTag(raw: string | null | undefined): Locale | null {
+  if (!raw) return null;
+  const s = raw.trim().toLowerCase();
+  if (s === 'de' || s.startsWith('de-') || s.startsWith('de_')) return 'de';
+  if (s === 'en' || s.startsWith('en-') || s.startsWith('en_')) return 'en';
+  return null;
+}
+
+export function detectBrowserLocale(languages?: readonly string[]): Locale {
+  const candidates: string[] = [];
+  if (languages && languages.length > 0) {
+    candidates.push(...languages);
+  } else if (typeof navigator !== 'undefined') {
+    if (Array.isArray(navigator.languages) && navigator.languages.length > 0) {
+      candidates.push(...navigator.languages);
+    }
+    if (navigator.language) {
+      candidates.push(navigator.language);
+    }
   }
-  if (typeof navigator !== 'undefined' && navigator.language?.toLowerCase().startsWith('de')) {
-    return 'de';
+  for (const tag of candidates) {
+    const matched = parseLocaleTag(tag);
+    if (matched) return matched;
   }
   return 'en';
 }
 
+function readInitialPreference(): LocalePreference {
+  if (typeof window !== 'undefined' && window.location?.search) {
+    const params = new URLSearchParams(window.location.search);
+    const param = (params.get('lang') ?? params.get('locale') ?? '').trim().toLowerCase();
+    if (param === 'auto') return 'auto';
+    const parsed = parseLocaleTag(param);
+    if (parsed) return parsed;
+  }
+  if (typeof localStorage !== 'undefined') {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (raw === 'auto' || raw === 'en' || raw === 'de') return raw;
+  }
+  return 'auto';
+}
+
 class I18nStore {
-  locale = $state<Locale>(readStoredLocale());
+  preference = $state<LocalePreference>(readInitialPreference());
+  detected = $state<Locale>(detectBrowserLocale());
+
+  constructor() {
+    this.syncDocumentLang();
+    if (typeof window !== 'undefined') {
+      window.addEventListener('languagechange', () => {
+        this.detected = detectBrowserLocale();
+        this.syncDocumentLang();
+      });
+    }
+  }
+
+  get locale(): Locale {
+    return this.preference === 'auto' ? this.detected : this.preference;
+  }
 
   t(key: string): string {
     return MESSAGES[this.locale][key] ?? MESSAGES.en[key] ?? key;
@@ -85,13 +132,24 @@ class I18nStore {
     this.set(this.locale === 'en' ? 'de' : 'en');
   }
 
-  set(loc: Locale): void {
-    this.locale = loc;
-    if (typeof localStorage !== 'undefined') {
-      localStorage.setItem(STORAGE_KEY, loc);
+  set(pref: LocalePreference): void {
+    this.preference = pref;
+    if (pref === 'auto') {
+      this.detected = detectBrowserLocale();
     }
+    if (typeof localStorage !== 'undefined') {
+      if (pref === 'auto') {
+        localStorage.removeItem(STORAGE_KEY);
+      } else {
+        localStorage.setItem(STORAGE_KEY, pref);
+      }
+    }
+    this.syncDocumentLang();
+  }
+
+  private syncDocumentLang(): void {
     if (typeof document !== 'undefined') {
-      document.documentElement.lang = loc;
+      document.documentElement.lang = this.locale;
     }
   }
 }

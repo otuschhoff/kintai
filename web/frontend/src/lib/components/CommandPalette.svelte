@@ -23,7 +23,9 @@
     ...(role === 'hr' || role === 'admin' ? [{ label: i18n.t('nav.hradmin'), run: () => onNavigate('hradmin') }] : []),
     ...(role === 'admin' ? [{ label: i18n.t('nav.archive'), run: () => onNavigate('archive') }] : []),
     { label: 'Toggle Theme (Dark / Light / System)', run: () => themeStore.cycle() },
-    { label: 'Switch Language (EN / DE)', run: () => i18n.toggle() }
+    { label: 'Language: Auto (Browser)', run: () => i18n.set('auto') },
+    { label: 'Language: English (EN)', run: () => i18n.set('en') },
+    { label: 'Language: Deutsch (DE)', run: () => i18n.set('de') }
   ]);
 
   const filtered = $derived(

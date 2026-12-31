@@ -180,15 +180,22 @@
           <Radio size={13} class={sseLive ? 'text-emerald-400' : 'text-slate-500'} />
           {sseLive ? i18n.t('label.live') : i18n.t('label.offline')}
         </span>
-        <button
-          type="button"
-          onclick={() => i18n.toggle()}
+        <label
           class="inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-xs font-medium"
           style="border-color: var(--border-color);"
         >
           <Globe size={13} />
-          {i18n.locale.toUpperCase()}
-        </button>
+          <select
+            aria-label="Language"
+            value={i18n.preference}
+            onchange={(e) => i18n.set((e.currentTarget as HTMLSelectElement).value as 'auto' | 'en' | 'de')}
+            class="bg-transparent text-xs font-medium outline-none cursor-pointer"
+          >
+            <option value="auto">Auto ({i18n.detected.toUpperCase()})</option>
+            <option value="en">EN</option>
+            <option value="de">DE</option>
+          </select>
+        </label>
         <button
           type="button"
           onclick={() => themeStore.cycle()}

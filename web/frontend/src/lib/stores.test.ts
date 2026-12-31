@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { formatMinutes } from './types';
-import { i18n } from './i18n.svelte';
+import { detectBrowserLocale, i18n } from './i18n.svelte';
 import { themeStore } from './theme.svelte';
 
 describe('formatMinutes', () => {
@@ -13,12 +13,28 @@ describe('formatMinutes', () => {
 });
 
 describe('i18n store', () => {
-  it('switches between EN and DE catalogs', () => {
-    i18n.set('en');
-    expect(i18n.t('nav.timesheet')).toBe('Timesheet');
+  it('detects browser locale from priority list with fallback to en', () => {
+    expect(detectBrowserLocale(['fr-FR', 'de-AT', 'en-US'])).toBe('de');
+    expect(detectBrowserLocale(['ja-JP', 'en-GB', 'de-DE'])).toBe('en');
+    expect(detectBrowserLocale(['es-ES', 'fr-FR'])).toBe('en');
+  });
+
+  it('switches between EN, DE, and Auto override modes and syncs document lang', () => {
     i18n.set('de');
+    expect(i18n.preference).toBe('de');
+    expect(i18n.locale).toBe('de');
     expect(i18n.t('nav.timesheet')).toBe('Monatsnachweis');
+    expect(document.documentElement.lang).toBe('de');
+
     i18n.set('en');
+    expect(i18n.preference).toBe('en');
+    expect(i18n.t('nav.timesheet')).toBe('Timesheet');
+    expect(document.documentElement.lang).toBe('en');
+
+    i18n.set('auto');
+    expect(i18n.preference).toBe('auto');
+    expect(i18n.locale).toBe(i18n.detected);
+    expect(document.documentElement.lang).toBe(i18n.detected);
   });
 });
 
