@@ -22,6 +22,7 @@
     { label: i18n.t('nav.reports'), run: () => onNavigate('reports') },
     ...(role === 'hr' || role === 'admin' ? [{ label: i18n.t('nav.hradmin'), run: () => onNavigate('hradmin') }] : []),
     ...(role === 'admin' ? [{ label: i18n.t('nav.archive'), run: () => onNavigate('archive') }] : []),
+    { label: i18n.t('nav.settings'), run: () => onNavigate('settings') },
     { label: 'Toggle Theme (Dark / Light / System)', run: () => themeStore.cycle() },
     { label: 'Language: Auto (Browser)', run: () => i18n.set('auto') },
     { label: 'Language: English (EN)', run: () => i18n.set('en') },

@@ -90,6 +90,13 @@ export interface PresenceEntry {
   long_absence?: boolean;
 }
 
+export interface SettingsResponse {
+  read_only: boolean;
+  storage_mode: string;
+  notify_mode: string;
+  seki_bridge_enabled: boolean;
+}
+
 export type NavSection =
   | 'dashboard'
   | 'clock'
@@ -98,7 +105,8 @@ export type NavSection =
   | 'presence'
   | 'reports'
   | 'hradmin'
-  | 'archive';
+  | 'archive'
+  | 'settings';
 
 export function formatMinutes(mins: number, signed = false): string {
   const neg = mins < 0;

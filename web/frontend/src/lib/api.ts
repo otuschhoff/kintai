@@ -2,7 +2,8 @@ import type {
   DashboardResponse,
   MeResponse,
   MonthlyTimesheet,
-  PresenceEntry
+  PresenceEntry,
+  SettingsResponse
 } from './types';
 
 let csrfToken = '';
@@ -78,6 +79,15 @@ export const api = {
   },
   archiveTables(): Promise<string[]> {
     return requestJSON<string[]>('/api/v1/admin/archive/tables');
+  },
+  settings(): Promise<SettingsResponse> {
+    return requestJSON<SettingsResponse>('/api/v1/settings');
+  },
+  setReadOnly(readOnly: boolean): Promise<SettingsResponse> {
+    return requestJSON<SettingsResponse>('/api/v1/settings/read-only', {
+      method: 'PUT',
+      body: JSON.stringify({ read_only: readOnly })
+    });
   },
   async downloadExport(format: 'csv' | 'xlsx' | 'json', title: string, headers: string[], rows: string[][]): Promise<Blob> {
     const reqHeaders = new Headers({ 'Content-Type': 'application/json' });

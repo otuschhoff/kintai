@@ -27,9 +27,10 @@ import (
 )
 
 const (
-	cspHeaderValue = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'"
-	hstsValue      = "max-age=31536000; includeSubDomains"
-	jsonKeyStatus  = "status"
+	cspHeaderValue  = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'"
+	hstsValue       = "max-age=31536000; includeSubDomains"
+	jsonKeyStatus   = "status"
+	jsonKeyReadOnly = "read_only"
 )
 
 // Dependencies bundles all services wired into [Server].
@@ -115,6 +116,8 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 		mux.HandleFunc("GET /auth/spnego", s.deps.SPNEGO.HandleNegotiate)
 	}
 	mux.Handle("GET /api/v1/me", s.guard(auth.RoleEmployee, http.HandlerFunc(s.handleMe)))
+	mux.Handle("GET /api/v1/settings", s.guard(auth.RoleEmployee, http.HandlerFunc(s.handleGetSettings)))
+	mux.Handle("PUT /api/v1/settings/read-only", s.guard(auth.RoleAdmin, http.HandlerFunc(s.handleSetReadOnly)))
 	mux.Handle("POST /auth/logout", s.guard(auth.RoleEmployee, http.HandlerFunc(s.handleLogout)))
 	mux.Handle("GET /api/v1/events", s.guard(auth.RoleEmployee, http.HandlerFunc(s.handleSSE)))
 
@@ -165,7 +168,53 @@ func (s *Server) withMiddleware(next http.Handler) http.Handler {
 }
 
 func isReadOnlySafePost(p string) bool {
-	return p == "/auth/logout" || p == "/api/v1/reports/pdf" || p == "/api/v1/export"
+	return p == "/auth/logout" ||
+		p == "/api/v1/reports/pdf" ||
+		p == "/api/v1/export" ||
+		p == "/api/v1/settings/read-only"
+}
+
+type readOnlySettingRequest struct {
+	ReadOnly bool `json:"read_only"`
+}
+
+func (s *Server) settingsPayload() map[string]any {
+	return map[string]any{
+		jsonKeyReadOnly:       s.readOnly.Load(),
+		"storage_mode":        string(s.deps.Config.Storage.Mode),
+		"notify_mode":         string(s.deps.Config.Notify.Mode),
+		"seki_bridge_enabled": s.deps.Config.SekiBridge.Enabled,
+	}
+}
+
+func (s *Server) handleGetSettings(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, s.settingsPayload())
+}
+
+func (s *Server) handleSetReadOnly(w http.ResponseWriter, r *http.Request) {
+	var req readOnlySettingRequest
+	if err := s.decodeJSON(w, r, &req); err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	s.readOnly.Store(req.ReadOnly)
+	if s.deps.Auditor != nil {
+		actor := actorFromRequest(r)
+		detail := "read-only mode disabled"
+		if req.ReadOnly {
+			detail = "read-only mode enabled"
+		}
+		s.deps.Auditor.Record(r.Context(), audit.Event{
+			Actor:   actor.Principal,
+			Role:    actor.Role.String(),
+			Action:  "settings.read_only",
+			Target:  jsonKeyReadOnly,
+			Outcome: audit.OutcomeSuccess,
+			Detail:  detail,
+		})
+	}
+	s.sse.Broadcast(SSEEvent{Type: "settings_changed", Payload: map[string]any{jsonKeyReadOnly: req.ReadOnly}})
+	writeJSON(w, http.StatusOK, s.settingsPayload())
 }
 
 func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
@@ -180,8 +229,8 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		jsonKeyStatus: "ok",
-		"read_only":   s.readOnly.Load(),
+		jsonKeyStatus:   "ok",
+		jsonKeyReadOnly: s.readOnly.Load(),
 	})
 }
 
@@ -192,10 +241,10 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"identity":   sess.Identity,
-		"csrf_token": sess.CSRFToken,
-		"role_name":  sess.Identity.Role.String(),
-		"read_only":  s.readOnly.Load(),
+		"identity":      sess.Identity,
+		"csrf_token":    sess.CSRFToken,
+		"role_name":     sess.Identity.Role.String(),
+		jsonKeyReadOnly: s.readOnly.Load(),
 	})
 }
 

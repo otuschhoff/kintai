@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Globe, LogOut, Moon, Radio, Search, Sun } from '@lucide/svelte';
+  import { Globe, LogOut, Moon, Radio, Search, Settings, Sun } from '@lucide/svelte';
   import CommandPalette from './lib/components/CommandPalette.svelte';
   import DataTable from './lib/components/DataTable.svelte';
   import DetailPane from './lib/components/DetailPane.svelte';
@@ -17,13 +17,16 @@
     type MeResponse,
     type MonthlyTimesheet,
     type NavSection,
-    type PresenceEntry
+    type PresenceEntry,
+    type SettingsResponse
   } from './lib/types';
 
   let active = $state<NavSection>('dashboard');
   let paletteOpen = $state(false);
   let sseLive = $state(false);
   let me = $state<MeResponse | null>(null);
+  let settings = $state<SettingsResponse | null>(null);
+  let savingReadOnly = $state(false);
   let dashboard = $state<DashboardResponse | null>(null);
   let timesheet = $state<MonthlyTimesheet | null>(null);
   let presence = $state<PresenceEntry[]>([]);
@@ -37,15 +40,35 @@
   let reqTo = $state(new Date().toISOString().slice(0, 10));
   let reqComment = $state('');
 
-  const isReadOnly = $derived(me?.read_only ?? true);
+  const isReadOnly = $derived(settings?.read_only ?? me?.read_only ?? true);
   const roleName = $derived(me?.role_name ?? 'employee');
 
   async function loadSession(): Promise<void> {
     try {
       me = await api.me();
+      settings = await api.settings().catch(() => null);
       await loadDashboard();
     } catch {
       me = null;
+    }
+  }
+
+  async function handleToggleReadOnly(): Promise<void> {
+    if (roleName !== 'admin' || savingReadOnly) return;
+    savingReadOnly = true;
+    errorBanner = '';
+    statusBanner = '';
+    try {
+      const next = !isReadOnly;
+      settings = await api.setReadOnly(next);
+      if (me) me = { ...me, read_only: settings.read_only };
+      statusBanner = settings.read_only
+        ? i18n.t('settings.read_only_active')
+        : i18n.t('settings.writes_enabled');
+    } catch (e) {
+      errorBanner = e instanceof Error ? e.message : 'Failed to update read-only mode';
+    } finally {
+      savingReadOnly = false;
     }
   }
 
@@ -71,6 +94,8 @@
         presence = await api.presence();
       } else if (section === 'archive') {
         archiveTables = await api.archiveTables();
+      } else if (section === 'settings') {
+        settings = await api.settings();
       }
     } catch (e) {
       errorBanner = e instanceof Error ? e.message : 'Failed to load section';
@@ -209,6 +234,16 @@
             <Sun size={13} />
           {/if}
           {themeStore.preference}
+        </button>
+        <button
+          type="button"
+          onclick={() => loadSection('settings')}
+          class="inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-xs"
+          style="border-color: var(--border-color);"
+          aria-label={i18n.t('nav.settings')}
+          title={i18n.t('nav.settings')}
+        >
+          <Settings size={13} />
         </button>
         {#if me}
           <button
@@ -384,6 +419,95 @@
             columns={[{ key: 'table', label: 'Table Name' }]}
             rows={archiveTables.map((t) => ({ table: t }))}
           />
+        {:else if active === 'settings'}
+          <div class="max-w-2xl space-y-4">
+            <div>
+              <h1 class="text-lg font-bold">{i18n.t('settings.title')}</h1>
+              <p class="text-xs mt-0.5" style="color: var(--text-muted);">{i18n.t('settings.subtitle')}</p>
+            </div>
+
+            <section
+              class="rounded-xl border p-4 space-y-3"
+              style="background-color: var(--bg-main); border-color: var(--border-color);"
+            >
+              <div class="flex items-center justify-between gap-2">
+                <h2 class="text-sm font-bold">{i18n.t('settings.read_only_title')}</h2>
+                <StatusBadge
+                  status={isReadOnly ? 'absent' : 'on_site'}
+                  label={isReadOnly ? i18n.t('settings.read_only_active') : i18n.t('settings.writes_enabled')}
+                />
+              </div>
+              <p class="text-xs" style="color: var(--text-muted);">{i18n.t('settings.read_only_desc')}</p>
+              {#if roleName !== 'admin'}
+                <p class="text-xs" style="color: var(--text-muted);">{i18n.t('settings.admin_only')}</p>
+              {/if}
+              <button
+                type="button"
+                role="switch"
+                aria-checked={isReadOnly}
+                disabled={roleName !== 'admin' || savingReadOnly}
+                onclick={handleToggleReadOnly}
+                class="rounded-lg px-3.5 py-1.5 text-xs font-semibold disabled:opacity-40"
+                style={isReadOnly
+                  ? 'background-color: var(--accent); color: #0f172a;'
+                  : 'border: 1px solid var(--border-color);'}
+              >
+                {savingReadOnly ? '...' : isReadOnly ? i18n.t('settings.disable_read_only') : i18n.t('settings.enable_read_only')}
+              </button>
+            </section>
+
+            <section
+              class="rounded-xl border p-4 space-y-2"
+              style="background-color: var(--bg-main); border-color: var(--border-color);"
+            >
+              <h2 class="text-sm font-bold">{i18n.t('settings.language_title')}</h2>
+              <p class="text-xs" style="color: var(--text-muted);">{i18n.t('settings.language_desc')}</p>
+              <select
+                aria-label={i18n.t('settings.language_title')}
+                value={i18n.preference}
+                onchange={(e) => i18n.set((e.currentTarget as HTMLSelectElement).value as 'auto' | 'en' | 'de')}
+                class="rounded-lg border px-2.5 py-1.5 text-xs bg-transparent"
+                style="border-color: var(--border-color);"
+              >
+                <option value="auto">Auto ({i18n.detected.toUpperCase()})</option>
+                <option value="en">English (EN)</option>
+                <option value="de">Deutsch (DE)</option>
+              </select>
+            </section>
+
+            <section
+              class="rounded-xl border p-4 space-y-2"
+              style="background-color: var(--bg-main); border-color: var(--border-color);"
+            >
+              <h2 class="text-sm font-bold">{i18n.t('settings.appearance_title')}</h2>
+              <p class="text-xs" style="color: var(--text-muted);">{i18n.t('settings.appearance_desc')}</p>
+              <button
+                type="button"
+                onclick={() => themeStore.cycle()}
+                class="rounded-lg border px-3 py-1.5 text-xs font-medium"
+                style="border-color: var(--border-color);"
+              >
+                {themeStore.preference} ({themeStore.resolved})
+              </button>
+            </section>
+
+            <section
+              class="rounded-xl border p-4 space-y-2"
+              style="background-color: var(--bg-main); border-color: var(--border-color);"
+            >
+              <h2 class="text-sm font-bold">{i18n.t('settings.runtime_title')}</h2>
+              <dl class="grid grid-cols-2 gap-2 text-xs">
+                <dt style="color: var(--text-muted);">Principal</dt>
+                <dd class="font-medium">{me?.identity.principal ?? '—'}</dd>
+                <dt style="color: var(--text-muted);">Role / Provider</dt>
+                <dd class="font-medium">{roleName} ({me?.identity.provider ?? '—'})</dd>
+                <dt style="color: var(--text-muted);">Storage Mode</dt>
+                <dd class="font-medium">{settings?.storage_mode ?? '—'}</dd>
+                <dt style="color: var(--text-muted);">Notify Mode</dt>
+                <dd class="font-medium">{settings?.notify_mode ?? '—'}</dd>
+              </dl>
+            </section>
+          </div>
         {:else}
           <h1 class="text-lg font-bold">{i18n.t('nav.hradmin')}</h1>
           <p class="text-sm" style="color: var(--text-muted);">

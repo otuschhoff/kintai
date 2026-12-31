@@ -6,6 +6,7 @@
     FileText,
     LayoutDashboard,
     Send,
+    Settings,
     ShieldCheck,
     Users
   } from '@lucide/svelte';
@@ -31,7 +32,8 @@
     { id: 'presence' as NavSection, label: i18n.t('nav.presence'), icon: Users, visible: true },
     { id: 'reports' as NavSection, label: i18n.t('nav.reports'), icon: FileText, visible: true },
     { id: 'hradmin' as NavSection, label: i18n.t('nav.hradmin'), icon: ShieldCheck, visible: isHR },
-    { id: 'archive' as NavSection, label: i18n.t('nav.archive'), icon: Database, visible: isAdmin }
+    { id: 'archive' as NavSection, label: i18n.t('nav.archive'), icon: Database, visible: isAdmin },
+    { id: 'settings' as NavSection, label: i18n.t('nav.settings'), icon: Settings, visible: true }
   ]);
 </script>
 
