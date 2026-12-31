@@ -149,6 +149,29 @@ func (s *Store) CreateBookingCorrection(ctx context.Context, tx Executor, req do
 	return id, nil
 }
 
+// GetBookingCorrection fetches a BUCHUNGSANTRAEGE header by BAID.
+func (s *Store) GetBookingCorrection(ctx context.Context, tx Executor, id int64) (domain.BookingCorrectionRequest, error) {
+	const q = `
+		SELECT BAID, BAFINR, BAPENR, BATAG, BAAKTUELLEEBENE, COALESCE(BAKOMMENTAR, '')
+		FROM BUCHUNGSANTRAEGE
+		WHERE BAID = @p1`
+	var r domain.BookingCorrectionRequest
+	var penr sql.NullFloat64
+	var dayRaw any
+	var lvl int
+	err := s.queryRow(ctx, tx, q, id).Scan(&r.ID, &r.Employee.CompanyID, &penr, &dayRaw, &lvl, &r.Comment)
+	if errors.Is(err, sql.ErrNoRows) {
+		return domain.BookingCorrectionRequest{}, domain.ErrNotFound
+	}
+	if err != nil {
+		return domain.BookingCorrectionRequest{}, fmt.Errorf("query BUCHUNGSANTRAEGE %d: %w", id, err)
+	}
+	r.Employee.EmployeeNo = floatToInt(penr)
+	r.Day = parseSQLTime(dayRaw)
+	r.CurrentLevel = domain.WorkflowLevel(lvl)
+	return r, nil
+}
+
 // TransitionBookingCorrection atomically advances BAAKTUELLEEBENE with optimistic locking
 // and appends an audit row to BUCHUNGSANTRAEGEHISTORY.
 func (s *Store) TransitionBookingCorrection(
