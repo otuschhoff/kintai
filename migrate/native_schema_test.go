@@ -3,6 +3,7 @@ package migrate_test
 import (
 	"context"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/otuschhoff/kintai/config"
@@ -29,6 +30,8 @@ func TestTransformLegacyToNativePrunesBloatAndPreservesExactUnits(t *testing.T) 
 
 	const seedLegacy = `
 CREATE TABLE PERSONAL (PEFINR INTEGER, PENR REAL, PEGUELTIG_AB TEXT, PEVNAME TEXT, PENAME TEXT, PEMAIL TEXT, PEAKTIV INTEGER, PEEIN TEXT, PEAUS TEXT, PEGEB TEXT, PEABT TEXT, PEKST TEXT, PEGRP TEXT, PEAUSWEIS TEXT, PETERMINAL TEXT, PETARIF INTEGER, PEUG INTEGER, PEFEIER INTEGER);
+CREATE TABLE WEBBENUTZER (WBID INTEGER, WBFINR INTEGER, WBPENR REAL, WBNAME TEXT, WBAKTIV INTEGER, WBROLLE INTEGER);
+CREATE TABLE WEBFREIGABENEU (WBFFINR INTEGER, WBFPENR REAL, WBFMODUL INTEGER, WBFEBENE INTEGER, WBFVORGESETZTER INTEGER, WBFVERTRETER INTEGER, WBFNURANTRAEGE INTEGER, WBFSOLLZEITPRUEFEN INTEGER);
 CREATE TABLE BSCHLUESSEL (BSKN TEXT, BSBEZ TEXT, BSEIN TEXT, BSART TEXT, BSPK TEXT, BSORUNDUNG INTEGER, BSOPAUSE INTEGER);
 CREATE TABLE BUCHUNGEN (BUFINR INTEGER, BUPENR REAL, BUTAG TEXT, BUTP1 INTEGER, BUSOLL TEXT, BUIST TEXT, BUPAUSE TEXT, BUSALDO TEXT, BUNV TEXT, BUFEHLER INTEGER);
 CREATE TABLE BUZEITEN (BZFINR INTEGER, BZPENR REAL, BZTAG TEXT, BZLNR INTEGER, BZUK TEXT, BZUG TEXT, BZAK TEXT, BZAG TEXT, BZIST TEXT, BZPAUSE TEXT, BZNV TEXT, BZBS TEXT, BZFT INTEGER, BZLKZ INTEGER, BZBEM TEXT, BZAEND TEXT);
@@ -40,6 +43,8 @@ CREATE TABLE ANTRAEGE (ANID INTEGER, ANFINR INTEGER, ANPENR REAL, ANDATUMVON TEX
 CREATE TABLE ANTRAGBEARBEITUNGHISTORY (ABHID INTEGER, ABHANTRAGSID INTEGER, ABHBEARBEITERWBID INTEGER, ABHEBENE INTEGER, ABHDATUM TEXT, ABHGRUND TEXT);
 
 INSERT INTO PERSONAL VALUES (1, 42.0, '2026-01-01', 'Alice', 'Example', 'alice@corp.example.com', 1, '2020-01-01', '1900-01-01', '1988-05-10', 'ENG', '100', 'G1', '9001', '', 1, 17, 1);
+INSERT INTO WEBBENUTZER VALUES (7, 1, 42.0, 'alice@corp.example.com', 1, 44);
+INSERT INTO WEBFREIGABENEU VALUES (1, 42.0, 1, 1, 99, 100, 0, 1);
 INSERT INTO BSCHLUESSEL VALUES ('UG', 'Vacation', 'G', 'U', 'U', 0, 1);
 INSERT INTO BUCHUNGEN VALUES (1, 42.0, '2026-06-10 00:00:00', 1, '08:00', '08:30', '00:30', '+00:30', '00:00', 2);
 INSERT INTO BUZEITEN VALUES (1, 42.0, '2026-06-10', 1, '08:00', '17:00', '08:00', '17:00', '08:30', '00:30', '00:00', 'A', 0, 0, '', 'online');
@@ -101,5 +106,53 @@ INSERT INTO ANTRAGBEARBEITUNGHISTORY VALUES (1, 10, 7, 1, '2026-06-01T09:00:00Z'
 	}
 	if scanErr := nativeDB.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM break_entries`).Scan(&brCount); scanErr != nil || brCount != 0 {
 		t.Fatalf("cascade delete left %d break_entries, want 0", brCount)
+	}
+
+	// Verify users and approval_chains ETL.
+	var uname string
+	if scanErr := nativeDB.Reader().QueryRowContext(ctx, `SELECT username FROM users WHERE company_id=1 AND employee_id=42`).Scan(&uname); scanErr != nil || uname != "alice@corp.example.com" {
+		t.Fatalf("users lookup = (%q, %v), want alice@corp.example.com", uname, scanErr)
+	}
+	var approverID int
+	if scanErr := nativeDB.Reader().QueryRowContext(ctx, `SELECT approver_id FROM approval_chains WHERE company_id=1 AND employee_id=42 AND workflow_type=1 AND step=1`).Scan(&approverID); scanErr != nil || approverID != 99 {
+		t.Fatalf("approval_chains lookup = (%d, %v), want 99", approverID, scanErr)
+	}
+
+	assertNativeConstraintsAndPlans(t, nativeDB)
+}
+
+func assertNativeConstraintsAndPlans(t *testing.T, nativeDB *db.Handle) {
+	t.Helper()
+	ctx := t.Context()
+
+	var userVer, statRows int
+	if err := nativeDB.Reader().QueryRowContext(ctx, `PRAGMA user_version`).Scan(&userVer); err != nil || userVer != migrate.NativeSchemaVersion {
+		t.Fatalf("PRAGMA user_version = (%d, %v), want %d", userVer, err, migrate.NativeSchemaVersion)
+	}
+	if err := nativeDB.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_stat1`).Scan(&statRows); err != nil || statRows == 0 {
+		t.Fatalf("sqlite_stat1 rows = (%d, %v), want > 0", statRows, err)
+	}
+	if _, err := nativeDB.Writer().ExecContext(ctx,
+		`INSERT INTO timesheets (company_id, employee_id, work_date, worked_minutes) VALUES (1, 42, '2026-06-11', '08:00')`,
+	); err == nil {
+		t.Fatal("expected STRICT table to reject string in INTEGER column worked_minutes")
+	}
+	if _, err := nativeDB.Writer().ExecContext(ctx,
+		`INSERT INTO time_balances (company_id, employee_id, year, month, account_id) VALUES (1, 42, 2026, 13, 100)`,
+	); err == nil {
+		t.Fatal("expected CHECK constraint to reject month=13")
+	}
+	if _, err := nativeDB.Writer().ExecContext(ctx,
+		`INSERT INTO leave_requests (id, company_id, employee_id, start_date, end_date, time_code, current_step, target_step) VALUES (99, 1, 42, '2026-07-05', '2026-07-01', 'UG', 0, 1)`,
+	); err == nil {
+		t.Fatal("expected CHECK constraint to reject end_date < start_date")
+	}
+
+	var id, parent, notused int
+	var detail string
+	if err := nativeDB.Reader().QueryRowContext(ctx,
+		`EXPLAIN QUERY PLAN SELECT company_id, employee_id, primary_code, secondary_code FROM calendar_events WHERE event_date = '2026-06-12'`,
+	).Scan(&id, &parent, &notused, &detail); err != nil || !strings.Contains(detail, "COVERING INDEX idx_calendar_events_date") {
+		t.Fatalf("expected COVERING INDEX idx_calendar_events_date, got (%q, %v)", detail, err)
 	}
 }

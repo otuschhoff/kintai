@@ -41,11 +41,12 @@ kintai migrate cutover --config config.yaml --backup /var/lib/kintai/pre-cutover
 
 ### Key Schema Optimizations
 
-1. **`WITHOUT ROWID` Composite B-Trees:** Eliminates duplicate `sqlite_autoindex_*` B-trees on all composite-PK tables (`timesheets`, `time_entries`, `break_entries`, `calendar_events`, `time_balances`, `leave_balances`, `employees`), cutting DB size by ~32% and speeding up employee date-range scans.
+1. **`STRICT` + `WITHOUT ROWID` Composite B-Trees:** Enforces strict SQLite typing and domain `CHECK` constraints across all 12 tables while eliminating duplicate `sqlite_autoindex_*` B-trees on composite-PK tables (~32% smaller and faster employee date-range scans).
 2. **Integer Employee Keys (`INTEGER` vs legacy `FLOAT`):** Normalizes all employee identifiers to `INTEGER`, enabling clean composite primary keys and `ON DELETE CASCADE` foreign keys.
 3. **Exact Fixed-Point Integers (`*_minutes`, `*_min`, `*_centidays`):** Replaces legacy `"HH:MM"` `varchar` durations and clock times with `INTEGER` minutes (`-1` for unset clock times) and legacy IEEE-754 `REAL` leave balances with exact `INTEGER` `CentiDays` (`100 == 1.00` day).
 4. **Sparse Calendar & Compact Balances:** Drops empty placeholder calendar days (~81% reduction), soft-deleted `BUZEITEN`/`BUPAUSEN` rows, scratch accounts (`>= 9000`), all-zero monthly balances, and legacy 51-column daily string matrices.
-5. **Bloat Exclusion & Targeted Partial Indexes:** Keeps legacy trigger change-logs, error dumps, backup tables, and hardware swipe archives in Tier 1 (`kintai-legacy.db`) while indexing only active operational slices (`WHERE error_code <> 0`, `WHERE current_step >= 0`, `WHERE delegate_id > 0`).
+5. **Covering & Partial Indexes + Deferred Indexing + `ANALYZE`:** Builds all secondary indexes *after* bulk loading (`migrate/sql/native_indexes.sql`), uses a 100% index-only covering index on `calendar_events` for the Presence Board, partial indexes for errors/open requests/emails/badges, sets `PRAGMA user_version`, and runs `ANALYZE; PRAGMA optimize;` so `sqlite_stat1` is populated immediately.
+6. **Runtime SQLite PRAGMAs (`db/sqlite.go`):** WAL mode, `synchronous(NORMAL)`, `foreign_keys(1)`, 32 MiB `cache_size`, `temp_store(MEMORY)`, and 256 MiB `mmap_size` on the concurrent read-only pool.
 
 ```bash
 kintai migrate optimize --legacy /var/lib/kintai/kintai-legacy.db --out /var/lib/kintai/kintai-native.db

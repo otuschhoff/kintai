@@ -22,6 +22,8 @@ const (
 	sqliteWriterConns   = 1
 	sqliteDirPerm       = 0o750
 	sqliteBusyFloorMS   = 100
+	sqliteCacheSizeKiB  = -32000    // 32 MiB page cache per connection
+	sqliteMmapSizeBytes = 268435456 // 256 MiB memory-mapped I/O for file DBs
 	sqlitePragmaForeign = "PRAGMA foreign_keys = ON"
 )
 
@@ -91,8 +93,13 @@ func buildSQLiteDSN(path string, busyMS int64, readOnly, isMemory bool) string {
 	}
 	q.Add("_pragma", "busy_timeout("+strconv.FormatInt(busyMS, 10)+")")
 	q.Add("_pragma", "foreign_keys(1)")
+	q.Add("_pragma", "cache_size("+strconv.Itoa(sqliteCacheSizeKiB)+")")
+	q.Add("_pragma", "temp_store(MEMORY)")
 	if readOnly {
 		q.Set("mode", "ro")
+		if !isMemory {
+			q.Add("_pragma", "mmap_size("+strconv.Itoa(sqliteMmapSizeBytes)+")")
+		}
 	} else if !isMemory {
 		q.Add("_pragma", "journal_mode(WAL)")
 		q.Add("_pragma", "synchronous(NORMAL)")

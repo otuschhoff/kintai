@@ -3,6 +3,7 @@ package migrate
 import (
 	"context"
 	"database/sql"
+	_ "embed"
 	"fmt"
 	"math"
 	"strconv"
@@ -22,7 +23,23 @@ const (
 	pkDateLen           = 8
 	isoDateLen          = 10
 	unsetClockMinute    = -1
+	minValidYear        = 1900
+	maxValidYear        = 2200
+	minMonth            = 1
+	maxMonth            = 12
 )
+
+//go:embed sql/native_tables.sql
+var nativeTablesSQL string
+
+//go:embed sql/native_indexes.sql
+var nativeIndexesSQL string
+
+type timesheetKey struct {
+	companyID  int
+	employeeID int
+	workDate   string
+}
 
 // NativeTableStat reports rows read from Tier-1 legacy SQLite, rows written to Tier-2 native SQLite,
 // and bloat rows pruned during optimization.
@@ -44,189 +61,21 @@ type OptimizeSummary struct {
 	CompletedAt   time.Time         `json:"completed_at"`
 }
 
-const nativeSQLiteDDL = `
-CREATE TABLE IF NOT EXISTS _kintai_native_meta (
-	key TEXT PRIMARY KEY,
-	value TEXT NOT NULL
-) WITHOUT ROWID;
-
-CREATE TABLE IF NOT EXISTS employees (
-	company_id INTEGER NOT NULL,
-	employee_id INTEGER NOT NULL,
-	effective_from TEXT NOT NULL,
-	first_name TEXT NOT NULL DEFAULT '',
-	last_name TEXT NOT NULL DEFAULT '',
-	email TEXT NOT NULL DEFAULT '',
-	is_active INTEGER NOT NULL DEFAULT 1,
-	hired_on TEXT NOT NULL DEFAULT '',
-	terminated_on TEXT,
-	birth_date TEXT,
-	department TEXT NOT NULL DEFAULT '',
-	cost_center TEXT NOT NULL DEFAULT '',
-	team TEXT NOT NULL DEFAULT '',
-	badge_number TEXT NOT NULL DEFAULT '',
-	terminal_group TEXT NOT NULL DEFAULT '',
-	schedule_id INTEGER NOT NULL DEFAULT 0,
-	leave_policy_id INTEGER NOT NULL DEFAULT 0,
-	holiday_calendar_id INTEGER NOT NULL DEFAULT 0,
-	PRIMARY KEY (company_id, employee_id, effective_from)
-) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS idx_employees_active_name ON employees (is_active, last_name, first_name);
-CREATE INDEX IF NOT EXISTS idx_employees_department ON employees (department, is_active);
-
-CREATE TABLE IF NOT EXISTS users (
-	id INTEGER PRIMARY KEY,
-	company_id INTEGER NOT NULL,
-	employee_id INTEGER NOT NULL,
-	username TEXT NOT NULL,
-	is_active INTEGER NOT NULL DEFAULT 1,
-	role_id INTEGER NOT NULL DEFAULT 0
-);
-CREATE INDEX IF NOT EXISTS idx_users_username ON users (LOWER(username));
-
-CREATE TABLE IF NOT EXISTS approval_chains (
-	company_id INTEGER NOT NULL,
-	employee_id INTEGER NOT NULL,
-	workflow_type INTEGER NOT NULL,
-	step INTEGER NOT NULL,
-	approver_id INTEGER NOT NULL,
-	delegate_id INTEGER NOT NULL DEFAULT 0,
-	requests_only INTEGER NOT NULL DEFAULT 0,
-	require_target_hours INTEGER NOT NULL DEFAULT 0,
-	PRIMARY KEY (company_id, employee_id, workflow_type, step)
-) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS idx_approval_chains_approver ON approval_chains (workflow_type, approver_id);
-CREATE INDEX IF NOT EXISTS idx_approval_chains_delegate ON approval_chains (workflow_type, delegate_id) WHERE delegate_id > 0;
-
-CREATE TABLE IF NOT EXISTS time_codes (
-	code TEXT PRIMARY KEY,
-	name TEXT NOT NULL DEFAULT '',
-	unit TEXT NOT NULL DEFAULT '',
-	category TEXT NOT NULL DEFAULT '',
-	calendar_group TEXT NOT NULL DEFAULT '',
-	skip_rounding INTEGER NOT NULL DEFAULT 0,
-	skip_breaks INTEGER NOT NULL DEFAULT 0
-) WITHOUT ROWID;
-
-CREATE TABLE IF NOT EXISTS timesheets (
-	company_id INTEGER NOT NULL,
-	employee_id INTEGER NOT NULL,
-	work_date TEXT NOT NULL,
-	shift_id INTEGER NOT NULL DEFAULT 0,
-	scheduled_minutes INTEGER NOT NULL DEFAULT 0,
-	worked_minutes INTEGER NOT NULL DEFAULT 0,
-	break_minutes INTEGER NOT NULL DEFAULT 0,
-	balance_minutes INTEGER NOT NULL DEFAULT 0,
-	uncredited_minutes INTEGER NOT NULL DEFAULT 0,
-	error_code INTEGER NOT NULL DEFAULT 0,
-	PRIMARY KEY (company_id, employee_id, work_date)
-) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS idx_timesheets_errors ON timesheets (work_date DESC, company_id, employee_id) WHERE error_code <> 0;
-
-CREATE TABLE IF NOT EXISTS time_entries (
-	company_id INTEGER NOT NULL,
-	employee_id INTEGER NOT NULL,
-	work_date TEXT NOT NULL,
-	sequence INTEGER NOT NULL,
-	raw_clock_in_min INTEGER NOT NULL DEFAULT -1,
-	raw_clock_out_min INTEGER NOT NULL DEFAULT -1,
-	clock_in_min INTEGER NOT NULL DEFAULT -1,
-	clock_out_min INTEGER NOT NULL DEFAULT -1,
-	worked_minutes INTEGER NOT NULL DEFAULT 0,
-	break_minutes INTEGER NOT NULL DEFAULT 0,
-	uncredited_minutes INTEGER NOT NULL DEFAULT 0,
-	time_code TEXT NOT NULL DEFAULT '',
-	crosses_midnight INTEGER NOT NULL DEFAULT 0,
-	note TEXT NOT NULL DEFAULT '',
-	updated_by TEXT NOT NULL DEFAULT '',
-	PRIMARY KEY (company_id, employee_id, work_date, sequence),
-	FOREIGN KEY (company_id, employee_id, work_date) REFERENCES timesheets (company_id, employee_id, work_date) ON DELETE CASCADE
-) WITHOUT ROWID;
-
-CREATE TABLE IF NOT EXISTS break_entries (
-	company_id INTEGER NOT NULL,
-	employee_id INTEGER NOT NULL,
-	work_date TEXT NOT NULL,
-	sequence INTEGER NOT NULL,
-	start_min INTEGER NOT NULL DEFAULT -1,
-	end_min INTEGER NOT NULL DEFAULT -1,
-	duration_minutes INTEGER NOT NULL DEFAULT 0,
-	note TEXT NOT NULL DEFAULT '',
-	updated_by TEXT NOT NULL DEFAULT '',
-	PRIMARY KEY (company_id, employee_id, work_date, sequence),
-	FOREIGN KEY (company_id, employee_id, work_date) REFERENCES timesheets (company_id, employee_id, work_date) ON DELETE CASCADE
-) WITHOUT ROWID;
-
-CREATE TABLE IF NOT EXISTS calendar_events (
-	company_id INTEGER NOT NULL,
-	employee_id INTEGER NOT NULL,
-	event_date TEXT NOT NULL,
-	primary_code TEXT NOT NULL DEFAULT '',
-	secondary_code TEXT NOT NULL DEFAULT '',
-	PRIMARY KEY (company_id, employee_id, event_date)
-) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS idx_calendar_events_date ON calendar_events (event_date);
-
-CREATE TABLE IF NOT EXISTS time_balances (
-	company_id INTEGER NOT NULL,
-	employee_id INTEGER NOT NULL,
-	year INTEGER NOT NULL,
-	month INTEGER NOT NULL,
-	account_id INTEGER NOT NULL,
-	carryover_minutes INTEGER NOT NULL DEFAULT 0,
-	monthly_minutes INTEGER NOT NULL DEFAULT 0,
-	capped_minutes INTEGER NOT NULL DEFAULT 0,
-	PRIMARY KEY (company_id, employee_id, year, month, account_id)
-) WITHOUT ROWID;
-
-CREATE TABLE IF NOT EXISTS leave_balances (
-	company_id INTEGER NOT NULL,
-	employee_id INTEGER NOT NULL,
-	year INTEGER NOT NULL,
-	carryover_centidays INTEGER NOT NULL DEFAULT 0,
-	entitlement_centidays INTEGER NOT NULL DEFAULT 0,
-	adjustment_centidays INTEGER NOT NULL DEFAULT 0,
-	annual_total_centidays INTEGER NOT NULL DEFAULT 0,
-	expired_centidays INTEGER NOT NULL DEFAULT 0,
-	used_centidays INTEGER NOT NULL DEFAULT 0,
-	planned_centidays INTEGER NOT NULL DEFAULT 0,
-	remaining_centidays INTEGER NOT NULL DEFAULT 0,
-	updated_by TEXT NOT NULL DEFAULT '',
-	PRIMARY KEY (company_id, employee_id, year)
-) WITHOUT ROWID;
-
-CREATE TABLE IF NOT EXISTS leave_requests (
-	id INTEGER PRIMARY KEY,
-	company_id INTEGER NOT NULL,
-	employee_id INTEGER NOT NULL,
-	start_date TEXT NOT NULL,
-	end_date TEXT NOT NULL,
-	time_code TEXT NOT NULL,
-	current_step INTEGER NOT NULL,
-	target_step INTEGER NOT NULL,
-	cancels_request_id INTEGER,
-	reason TEXT NOT NULL DEFAULT '',
-	workdays_only INTEGER NOT NULL DEFAULT 1,
-	include_holidays INTEGER NOT NULL DEFAULT 0,
-	include_saturdays INTEGER NOT NULL DEFAULT 0,
-	include_sundays INTEGER NOT NULL DEFAULT 0
-);
-CREATE INDEX IF NOT EXISTS idx_leave_requests_open ON leave_requests (current_step, company_id, employee_id) WHERE current_step >= 0;
-
-CREATE TABLE IF NOT EXISTS leave_request_events (
-	id INTEGER PRIMARY KEY,
-	request_id INTEGER NOT NULL,
-	actor_user_id INTEGER NOT NULL,
-	step INTEGER NOT NULL,
-	occurred_at TEXT NOT NULL,
-	comment TEXT NOT NULL DEFAULT '',
-	FOREIGN KEY (request_id) REFERENCES leave_requests (id) ON DELETE CASCADE
-);
-CREATE INDEX IF NOT EXISTS idx_leave_request_events_req ON leave_request_events (request_id, occurred_at);
-`
-
-// InitNativeSchema creates the optimized Tier-2 kintai SQLite schema in dst.
+// InitNativeSchema creates the optimized Tier-2 kintai SQLite tables and indexes in dst.
 func InitNativeSchema(ctx context.Context, dst *db.Handle) error {
+	if err := initNativeTables(ctx, dst); err != nil {
+		return err
+	}
+	if _, err := dst.Writer().ExecContext(ctx, nativeIndexesSQL); err != nil {
+		return fmt.Errorf("init native kintai indexes: %w", err)
+	}
+	if _, err := dst.Writer().ExecContext(ctx, "PRAGMA user_version = "+strconv.Itoa(NativeSchemaVersion)); err != nil {
+		return fmt.Errorf("set native user_version: %w", err)
+	}
+	return nil
+}
+
+func initNativeTables(ctx context.Context, dst *db.Handle) error {
 	if dst == nil || dst.Writer() == nil {
 		return db.ErrNilDB
 	}
@@ -236,20 +85,16 @@ func InitNativeSchema(ctx context.Context, dst *db.Handle) error {
 	if dst.Dialect() != db.DialectSQLite {
 		return fmt.Errorf("%w: native schema requires sqlite", db.ErrWrongDialect)
 	}
-	if _, err := dst.Writer().ExecContext(ctx, nativeSQLiteDDL); err != nil {
-		return fmt.Errorf("init native kintai schema: %w", err)
+	if _, err := dst.Writer().ExecContext(ctx, nativeTablesSQL); err != nil {
+		return fmt.Errorf("init native kintai tables: %w", err)
 	}
 	return nil
 }
 
 // TransformLegacyToNative transforms a Tier-1 Legacy-Mirror SQLite database (legacyDB)
-// into an optimized Tier-2 Native kintai SQLite database (nativeDB):
-//   - Converts FLOAT PENR keys to INTEGER
-//   - Converts "HH:MM" strings to exact INTEGER minutes and REAL leave balances to INTEGER CentiDays
-//   - Normalizes yyyyMMdd calendar strings to ISO YYYY-MM-DD
-//   - Prunes empty PERSONENKALENDER placeholder rows (~81% reduction)
-//   - Prunes soft-deleted BUZEITEN/BUPAUSEN rows
-//   - Prunes scratch (>=9000) and all-zero ZEITKONTENWERTE rows
+// into an optimized Tier-2 Native kintai SQLite database (nativeDB).
+// Secondary indexes are deferred until after bulk loading, followed by ANALYZE and PRAGMA optimize
+// so B-trees are compact and sqlite_stat1 query-planner statistics are populated immediately.
 func TransformLegacyToNative(ctx context.Context, legacyDB, nativeDB *db.Handle) (OptimizeSummary, error) {
 	if legacyDB == nil || nativeDB == nil {
 		return OptimizeSummary{}, db.ErrNilDB
@@ -257,17 +102,26 @@ func TransformLegacyToNative(ctx context.Context, legacyDB, nativeDB *db.Handle)
 	if ctx == nil {
 		return OptimizeSummary{}, db.ErrNilContext
 	}
-	if err := InitNativeSchema(ctx, nativeDB); err != nil {
+	if err := initNativeTables(ctx, nativeDB); err != nil {
 		return OptimizeSummary{}, err
 	}
 
+	knownTimesheets := make(map[timesheetKey]struct{})
 	summary := OptimizeSummary{SchemaVersion: NativeSchemaVersion}
 	steps := []func(context.Context, *sql.DB, *sql.Tx) (NativeTableStat, error){
 		transformEmployees,
+		transformUsers,
+		transformApprovalChains,
 		transformTimeCodes,
-		transformTimesheets,
-		transformTimeEntries,
-		transformBreakEntries,
+		func(c context.Context, src *sql.DB, tx *sql.Tx) (NativeTableStat, error) {
+			return transformTimesheets(c, src, tx, knownTimesheets)
+		},
+		func(c context.Context, src *sql.DB, tx *sql.Tx) (NativeTableStat, error) {
+			return transformTimeEntries(c, src, tx, knownTimesheets)
+		},
+		func(c context.Context, src *sql.DB, tx *sql.Tx) (NativeTableStat, error) {
+			return transformBreakEntries(c, src, tx, knownTimesheets)
+		},
 		transformCalendarEventsSparse,
 		transformTimeBalancesCompact,
 		transformLeaveBalances,
@@ -298,6 +152,17 @@ func TransformLegacyToNative(ctx context.Context, legacyDB, nativeDB *db.Handle)
 	}); err != nil {
 		return OptimizeSummary{}, fmt.Errorf("transform legacy to native: %w", err)
 	}
+
+	if _, err := nativeDB.Writer().ExecContext(ctx, nativeIndexesSQL); err != nil {
+		return OptimizeSummary{}, fmt.Errorf("create native indexes: %w", err)
+	}
+	if _, err := nativeDB.Writer().ExecContext(ctx, "PRAGMA user_version = "+strconv.Itoa(NativeSchemaVersion)); err != nil {
+		return OptimizeSummary{}, fmt.Errorf("set native user_version: %w", err)
+	}
+	if _, err := nativeDB.Writer().ExecContext(ctx, "ANALYZE; PRAGMA optimize;"); err != nil {
+		return OptimizeSummary{}, fmt.Errorf("analyze native sqlite: %w", err)
+	}
+
 	summary.CompletedAt = time.Now().UTC()
 	return summary, nil
 }
@@ -353,7 +218,7 @@ func transformEmployees(ctx context.Context, src *sql.DB, dst *sql.Tx) (NativeTa
 		stat.LegacyRows++
 		if _, err := stmt.ExecContext(ctx,
 			finr, int(math.Round(penr)), normalizeISODate(validFrom), strings.TrimSpace(vname), strings.TrimSpace(name),
-			strings.TrimSpace(email), active, normalizeISODate(ein), nullableISODate(aus), nullableISODate(geb),
+			strings.TrimSpace(email), normalizeBoolInt(active), normalizeISODate(ein), nullableISODate(aus), nullableISODate(geb),
 			strings.TrimSpace(abt), strings.TrimSpace(kst), strings.TrimSpace(grp),
 			strings.TrimSpace(badge), strings.TrimSpace(termGrp), tariff, ug, feier,
 		); err != nil {
@@ -363,6 +228,96 @@ func transformEmployees(ctx context.Context, src *sql.DB, dst *sql.Tx) (NativeTa
 	}
 	if err := rows.Err(); err != nil {
 		return stat, fmt.Errorf("iterate PERSONAL: %w", err)
+	}
+	return stat, nil
+}
+
+func transformUsers(ctx context.Context, src *sql.DB, dst *sql.Tx) (NativeTableStat, error) {
+	stat := NativeTableStat{LegacyTable: "WEBBENUTZER", NativeTable: "users"}
+	if ok, err := tableExistsSQLite(ctx, src, "WEBBENUTZER"); err != nil || !ok {
+		return stat, err
+	}
+	rows, err := src.QueryContext(ctx, `
+		SELECT WBID, COALESCE(WBFINR, 0), COALESCE(WBPENR, 0), COALESCE(WBNAME, ''),
+		       COALESCE(WBAKTIV, 0), COALESCE(WBROLLE, 0)
+		FROM WEBBENUTZER`)
+	if err != nil {
+		return stat, fmt.Errorf("read WEBBENUTZER: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	stmt, err := dst.PrepareContext(ctx, `
+		INSERT OR REPLACE INTO users (id, company_id, employee_id, username, is_active, role_id)
+		VALUES (?1,?2,?3,?4,?5,?6)`)
+	if err != nil {
+		return stat, fmt.Errorf("prepare users insert: %w", err)
+	}
+	defer func() { _ = stmt.Close() }()
+
+	for rows.Next() {
+		var id, finr, active, roleID int
+		var penr float64
+		var username string
+		if scanErr := rows.Scan(&id, &finr, &penr, &username, &active, &roleID); scanErr != nil {
+			return stat, fmt.Errorf("scan WEBBENUTZER: %w", scanErr)
+		}
+		stat.LegacyRows++
+		if _, err := stmt.ExecContext(ctx, id, finr, int(math.Round(penr)), strings.TrimSpace(username), normalizeBoolInt(active), roleID); err != nil {
+			return stat, fmt.Errorf("insert user: %w", err)
+		}
+		stat.NativeRows++
+	}
+	if err := rows.Err(); err != nil {
+		return stat, fmt.Errorf("iterate WEBBENUTZER: %w", err)
+	}
+	return stat, nil
+}
+
+func transformApprovalChains(ctx context.Context, src *sql.DB, dst *sql.Tx) (NativeTableStat, error) {
+	stat := NativeTableStat{LegacyTable: "WEBFREIGABENEU", NativeTable: "approval_chains"}
+	if ok, err := tableExistsSQLite(ctx, src, "WEBFREIGABENEU"); err != nil || !ok {
+		return stat, err
+	}
+	rows, err := src.QueryContext(ctx, `
+		SELECT WBFFINR, WBFPENR, WBFMODUL, WBFEBENE,
+		       COALESCE(WBFVORGESETZTER, 0), COALESCE(WBFVERTRETER, 0),
+		       COALESCE(WBFNURANTRAEGE, 0), COALESCE(WBFSOLLZEITPRUEFEN, 0)
+		FROM WEBFREIGABENEU`)
+	if err != nil {
+		return stat, fmt.Errorf("read WEBFREIGABENEU: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	stmt, err := dst.PrepareContext(ctx, `
+		INSERT OR REPLACE INTO approval_chains (
+			company_id, employee_id, workflow_type, step, approver_id, delegate_id, requests_only, require_target_hours
+		) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)`)
+	if err != nil {
+		return stat, fmt.Errorf("prepare approval_chains insert: %w", err)
+	}
+	defer func() { _ = stmt.Close() }()
+
+	for rows.Next() {
+		var finr, mod, step, approver, delegate, reqOnly, chkTarget int
+		var penr float64
+		if scanErr := rows.Scan(&finr, &penr, &mod, &step, &approver, &delegate, &reqOnly, &chkTarget); scanErr != nil {
+			return stat, fmt.Errorf("scan WEBFREIGABENEU: %w", scanErr)
+		}
+		stat.LegacyRows++
+		if step < 1 {
+			stat.PrunedRows++
+			continue
+		}
+		if _, err := stmt.ExecContext(ctx,
+			finr, int(math.Round(penr)), mod, step, approver, delegate,
+			normalizeBoolInt(reqOnly), normalizeBoolInt(chkTarget),
+		); err != nil {
+			return stat, fmt.Errorf("insert approval_chain: %w", err)
+		}
+		stat.NativeRows++
+	}
+	if err := rows.Err(); err != nil {
+		return stat, fmt.Errorf("iterate WEBFREIGABENEU: %w", err)
 	}
 	return stat, nil
 }
@@ -397,7 +352,8 @@ func transformTimeCodes(ctx context.Context, src *sql.DB, dst *sql.Tx) (NativeTa
 		}
 		stat.LegacyRows++
 		if _, err := stmt.ExecContext(ctx, strings.TrimSpace(code), strings.TrimSpace(name),
-			strings.TrimSpace(unit), strings.TrimSpace(cat), strings.TrimSpace(group), skipR, skipB); err != nil {
+			strings.TrimSpace(unit), strings.TrimSpace(cat), strings.TrimSpace(group),
+			normalizeBoolInt(skipR), normalizeBoolInt(skipB)); err != nil {
 			return stat, fmt.Errorf("insert time_code: %w", err)
 		}
 		stat.NativeRows++
@@ -408,7 +364,7 @@ func transformTimeCodes(ctx context.Context, src *sql.DB, dst *sql.Tx) (NativeTa
 	return stat, nil
 }
 
-func transformTimesheets(ctx context.Context, src *sql.DB, dst *sql.Tx) (NativeTableStat, error) {
+func transformTimesheets(ctx context.Context, src *sql.DB, dst *sql.Tx, known map[timesheetKey]struct{}) (NativeTableStat, error) {
 	stat := NativeTableStat{LegacyTable: "BUCHUNGEN", NativeTable: "timesheets"}
 	if ok, err := tableExistsSQLite(ctx, src, "BUCHUNGEN"); err != nil || !ok {
 		return stat, err
@@ -441,13 +397,16 @@ func transformTimesheets(ctx context.Context, src *sql.DB, dst *sql.Tx) (NativeT
 			return stat, fmt.Errorf("scan BUCHUNGEN: %w", scanErr)
 		}
 		stat.LegacyRows++
+		empID := int(math.Round(penr))
+		isoDay := normalizeISODate(dayRaw)
 		if _, err := stmt.ExecContext(ctx,
-			finr, int(math.Round(penr)), normalizeISODate(dayRaw), tp1,
+			finr, empID, isoDay, tp1,
 			int(parseHHMM(soll)), int(parseHHMM(ist)), int(parseHHMM(pause)),
 			int(parseHHMM(saldo)), int(parseHHMM(nv)), errCode,
 		); err != nil {
 			return stat, fmt.Errorf("insert timesheet: %w", err)
 		}
+		known[timesheetKey{companyID: finr, employeeID: empID, workDate: isoDay}] = struct{}{}
 		stat.NativeRows++
 	}
 	if err := rows.Err(); err != nil {
@@ -456,7 +415,7 @@ func transformTimesheets(ctx context.Context, src *sql.DB, dst *sql.Tx) (NativeT
 	return stat, nil
 }
 
-func transformTimeEntries(ctx context.Context, src *sql.DB, dst *sql.Tx) (NativeTableStat, error) {
+func transformTimeEntries(ctx context.Context, src *sql.DB, dst *sql.Tx, known map[timesheetKey]struct{}) (NativeTableStat, error) {
 	stat := NativeTableStat{LegacyTable: "BUZEITEN", NativeTable: "time_entries"}
 	if ok, err := tableExistsSQLite(ctx, src, "BUZEITEN"); err != nil || !ok {
 		return stat, err
@@ -502,20 +461,24 @@ func transformTimeEntries(ctx context.Context, src *sql.DB, dst *sql.Tx) (Native
 			return stat, fmt.Errorf("scan BUZEITEN: %w", scanErr)
 		}
 		stat.LegacyRows++
-		if deleted != 0 {
+		if deleted != 0 || lnr < 0 {
 			stat.PrunedRows++
 			continue
 		}
 		empID := int(math.Round(penr))
 		isoDay := normalizeISODate(dayRaw)
-		if _, err := ensureParentStmt.ExecContext(ctx, finr, empID, isoDay); err != nil {
-			return stat, fmt.Errorf("ensure parent timesheet: %w", err)
+		k := timesheetKey{companyID: finr, employeeID: empID, workDate: isoDay}
+		if _, ok := known[k]; !ok {
+			if _, err := ensureParentStmt.ExecContext(ctx, finr, empID, isoDay); err != nil {
+				return stat, fmt.Errorf("ensure parent timesheet: %w", err)
+			}
+			known[k] = struct{}{}
 		}
 		if _, err := stmt.ExecContext(ctx,
 			finr, empID, isoDay, lnr,
 			parseClockMinute(uk), parseClockMinute(ug), parseClockMinute(ak), parseClockMinute(ag),
 			int(parseHHMM(ist)), int(parseHHMM(pause)), int(parseHHMM(nv)),
-			strings.TrimSpace(bs), nextDay, strings.TrimSpace(bem), strings.TrimSpace(aend),
+			strings.TrimSpace(bs), normalizeBoolInt(nextDay), strings.TrimSpace(bem), strings.TrimSpace(aend),
 		); err != nil {
 			return stat, fmt.Errorf("insert time_entry: %w", err)
 		}
@@ -527,7 +490,7 @@ func transformTimeEntries(ctx context.Context, src *sql.DB, dst *sql.Tx) (Native
 	return stat, nil
 }
 
-func transformBreakEntries(ctx context.Context, src *sql.DB, dst *sql.Tx) (NativeTableStat, error) {
+func transformBreakEntries(ctx context.Context, src *sql.DB, dst *sql.Tx, known map[timesheetKey]struct{}) (NativeTableStat, error) {
 	stat := NativeTableStat{LegacyTable: "BUPAUSEN", NativeTable: "break_entries"}
 	if ok, err := tableExistsSQLite(ctx, src, "BUPAUSEN"); err != nil || !ok {
 		return stat, err
@@ -566,14 +529,18 @@ func transformBreakEntries(ctx context.Context, src *sql.DB, dst *sql.Tx) (Nativ
 			return stat, fmt.Errorf("scan BUPAUSEN: %w", scanErr)
 		}
 		stat.LegacyRows++
-		if deleted != 0 {
+		if deleted != 0 || lnr < 0 {
 			stat.PrunedRows++
 			continue
 		}
 		empID := int(math.Round(penr))
 		isoDay := normalizeISODate(dayRaw)
-		if _, err := ensureParentStmt.ExecContext(ctx, finr, empID, isoDay); err != nil {
-			return stat, fmt.Errorf("ensure parent timesheet for break: %w", err)
+		k := timesheetKey{companyID: finr, employeeID: empID, workDate: isoDay}
+		if _, ok := known[k]; !ok {
+			if _, err := ensureParentStmt.ExecContext(ctx, finr, empID, isoDay); err != nil {
+				return stat, fmt.Errorf("ensure parent timesheet for break: %w", err)
+			}
+			known[k] = struct{}{}
 		}
 		if _, err := stmt.ExecContext(ctx,
 			finr, empID, isoDay, lnr,
@@ -665,7 +632,7 @@ func transformTimeBalancesCompact(ctx context.Context, src *sql.DB, dst *sql.Tx)
 		}
 		stat.LegacyRows++
 		wvMin, mMin, mkMin := int(parseHHMM(wv)), int(parseHHMM(m)), int(parseHHMM(mk))
-		if acct >= scratchAccountFloor || (wvMin == 0 && mMin == 0 && mkMin == 0) {
+		if acct >= scratchAccountFloor || yr < minValidYear || yr > maxValidYear || mon < minMonth || mon > maxMonth || (wvMin == 0 && mMin == 0 && mkMin == 0) {
 			stat.PrunedRows++
 			continue
 		}
@@ -774,10 +741,12 @@ func transformLeaveRequests(ctx context.Context, src *sql.DB, dst *sql.Tx) (Nati
 		if cancelID.Valid {
 			cancelVal = cancelID.Int64
 		}
+		startISO := normalizeISODate(fromRaw)
+		endISO := max(normalizeISODate(toRaw), startISO)
 		if _, err := stmt.ExecContext(ctx,
-			id, finr, int(math.Round(penr)), normalizeISODate(fromRaw), normalizeISODate(toRaw),
+			id, finr, int(math.Round(penr)), startISO, endISO,
 			strings.TrimSpace(code), curLvl, tgtLvl, cancelVal, strings.TrimSpace(reason),
-			soll, hol, sat, sun,
+			normalizeBoolInt(soll), normalizeBoolInt(hol), normalizeBoolInt(sat), normalizeBoolInt(sun),
 		); err != nil {
 			return stat, fmt.Errorf("insert leave_request: %w", err)
 		}
@@ -855,10 +824,17 @@ func parseClockMinute(raw string) int {
 		return unsetClockMinute
 	}
 	m, err := domain.ParseHHMM(s)
-	if err != nil {
+	if err != nil || m < 0 {
 		return unsetClockMinute
 	}
 	return int(m)
+}
+
+func normalizeBoolInt(v int) int {
+	if v != 0 {
+		return 1
+	}
+	return 0
 }
 
 func toCenti(v float64) int64 {
