@@ -167,6 +167,87 @@ func scanBookingDays(rows *sql.Rows, capHint int) ([]domain.BookingDay, error) {
 	return out, nil
 }
 
+// SaveBookingDay upserts a BUCHUNGEN header and replaces its BUZEITEN intervals and BUPAUSEN breaks
+// for (day.Employee, day.Date) inside the caller's transaction (HR Einzelkorrektur).
+func (s *Store) SaveBookingDay(ctx context.Context, tx Executor, day domain.BookingDay, stamp string) error {
+	if err := day.Employee.Validate(); err != nil {
+		return fmt.Errorf("validate employee key: %w", err)
+	}
+	isoDate := formatSQLDate(day.Date)
+	args := []any{
+		day.Employee.CompanyID, day.Employee.EmployeeNo, isoDate,
+		day.DayPlanID, day.Target.FormatHHMM(), day.Actual.FormatHHMM(),
+		day.BreakTotal.FormatHHMM(), day.Balance.FormatHHMM(),
+		day.Uncredited.FormatHHMM(), day.ErrorCode,
+	}
+	const upd = `
+		UPDATE BUCHUNGEN
+		SET BUTP1 = @p4, BUSOLL = @p5, BUIST = @p6, BUPAUSE = @p7,
+		    BUSALDO = @p8, BUNV = @p9, BUFEHLER = @p10
+		WHERE BUFINR = @p1 AND BUPENR = @p2 AND BUTAG = @p3`
+	res, err := s.execWrite(ctx, tx, upd, args...)
+	if err != nil {
+		return fmt.Errorf("update BUCHUNGEN: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("BUCHUNGEN rows affected: %w", err)
+	}
+	if affected == 0 {
+		const ins = `
+			INSERT INTO BUCHUNGEN (BUFINR, BUPENR, BUTAG, BUTP1, BUSOLL, BUIST, BUPAUSE, BUSALDO, BUNV, BUFEHLER)
+			VALUES (@p1, @p2, @p3, @p4, @p5, @p6, @p7, @p8, @p9, @p10)`
+		if _, insErr := s.execWrite(ctx, tx, ins, args...); insErr != nil {
+			return fmt.Errorf("insert BUCHUNGEN: %w", insErr)
+		}
+	}
+
+	if _, err := s.execWrite(ctx, tx, `DELETE FROM BUZEITEN WHERE BZFINR = @p1 AND BZPENR = @p2 AND BZTAG = @p3`,
+		day.Employee.CompanyID, day.Employee.EmployeeNo, isoDate); err != nil {
+		return fmt.Errorf("clear BUZEITEN: %w", err)
+	}
+	const insBZ = `
+		INSERT INTO BUZEITEN (BZFINR, BZPENR, BZTAG, BZLNR, BZUK, BZUG, BZAK, BZAG, BZIST, BZPAUSE, BZNV, BZBS, BZFT, BZLKZ, BZBEM, BZAEND)
+		VALUES (@p1, @p2, @p3, @p4, @p5, @p6, @p7, @p8, @p9, @p10, @p11, @p12, @p13, @p14, @p15, @p16)`
+	for i, iv := range day.Intervals {
+		seq := iv.SeqNo
+		if seq <= 0 {
+			seq = i + 1
+		}
+		if _, err := s.execWrite(ctx, tx, insBZ,
+			day.Employee.CompanyID, day.Employee.EmployeeNo, isoDate, seq,
+			iv.RawIn, iv.RawOut, iv.CalcIn, iv.CalcOut,
+			iv.Actual.FormatHHMM(), iv.Break.FormatHHMM(), iv.Uncredited.FormatHHMM(),
+			strings.TrimSpace(iv.BookingCode), boolToSmallInt(iv.NextDay), boolToSmallInt(iv.Deleted),
+			iv.Note, stamp,
+		); err != nil {
+			return fmt.Errorf("insert BUZEITEN seq %d: %w", seq, err)
+		}
+	}
+
+	if _, err := s.execWrite(ctx, tx, `DELETE FROM BUPAUSEN WHERE BPFINR = @p1 AND BPPENR = @p2 AND BPTAG = @p3`,
+		day.Employee.CompanyID, day.Employee.EmployeeNo, isoDate); err != nil {
+		return fmt.Errorf("clear BUPAUSEN: %w", err)
+	}
+	const insBP = `
+		INSERT INTO BUPAUSEN (BPFINR, BPPENR, BPTAG, BPLNR, BPVON, BPBIS, BPZEIT, BPLKZ, BPBEM, BPAEND)
+		VALUES (@p1, @p2, @p3, @p4, @p5, @p6, @p7, @p8, @p9, @p10)`
+	for i, br := range day.Breaks {
+		seq := br.SeqNo
+		if seq <= 0 {
+			seq = i + 1
+		}
+		if _, err := s.execWrite(ctx, tx, insBP,
+			day.Employee.CompanyID, day.Employee.EmployeeNo, isoDate, seq,
+			br.FromHHMM, br.ToHHMM, br.Duration.FormatHHMM(), boolToSmallInt(br.Deleted),
+			br.Note, stamp,
+		); err != nil {
+			return fmt.Errorf("insert BUPAUSEN seq %d: %w", seq, err)
+		}
+	}
+	return nil
+}
+
 // DeletePostExitBookings removes BUZEITEN, BUPAUSEN, BUCHUNGEN, and PERSONENKALENDER rows strictly after exitDate.
 func (s *Store) DeletePostExitBookings(
 	ctx context.Context,
