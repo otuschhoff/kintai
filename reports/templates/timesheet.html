@@ -1,0 +1,42 @@
+{{define "document"}}
+<div class="header">
+  <div class="doc-title">{{.Source.Title}}</div>
+  <div class="doc-subtitle">{{.Source.Subtitle}}</div>
+</div>
+<div class="meta-box">
+  <div class="meta-row"><span class="meta-label">{{.Source.L.Employee}}:</span> {{.Source.EmployeeName}} ({{.Source.EmployeeKey}})</div>
+  <div class="meta-row"><span class="meta-label">{{.Source.L.Period}}:</span> {{.Source.Period}} | <span class="meta-label">{{.Source.L.Generated}}:</span> {{.Source.GeneratedAt}}</div>
+</div>
+<table>
+  <thead>
+    <tr>
+      <th>{{.Source.L.Date}}</th>
+      <th class="num">{{.Source.L.Target}}</th>
+      <th class="num">{{.Source.L.Actual}}</th>
+      <th class="num">{{.Source.L.Break}}</th>
+      <th class="num">{{.Source.L.Balance}}</th>
+      <th>{{.Source.L.Code}}</th>
+    </tr>
+  </thead>
+  <tbody>
+    {{range .Source.Rows}}
+    <tr>
+      <td>{{.Date}}</td>
+      <td class="num">{{.Target}}</td>
+      <td class="num">{{.Actual}}</td>
+      <td class="num">{{.Break}}</td>
+      <td class="num">{{.Balance}}</td>
+      <td>{{.Code}}</td>
+    </tr>
+    {{end}}
+    <tr class="summary">
+      <td>{{.Source.L.Total}}</td>
+      <td class="num">{{.Source.TotalTarget}}</td>
+      <td class="num">{{.Source.TotalActual}}</td>
+      <td class="num">{{.Source.TotalBreak}}</td>
+      <td class="num">{{.Source.TotalBalance}}</td>
+      <td></td>
+    </tr>
+  </tbody>
+</table>
+{{end}}

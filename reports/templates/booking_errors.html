@@ -1,0 +1,31 @@
+{{define "document"}}
+<div class="header">
+  <div class="doc-title">{{.Source.Title}}</div>
+  <div class="doc-subtitle">{{.Source.Subtitle}}</div>
+</div>
+<div class="meta-box">
+  <div class="meta-row"><span class="meta-label">{{.Source.L.Period}}:</span> {{.Source.Period}} | <span class="meta-label">{{.Source.L.Generated}}:</span> {{.Source.GeneratedAt}}</div>
+</div>
+<table>
+  <thead>
+    <tr>
+      <th>{{.Source.L.Employee}}</th>
+      <th>{{.Source.L.Date}}</th>
+      <th class="num">{{.Source.L.ErrorCode}}</th>
+      <th class="num">{{.Source.L.Target}}</th>
+      <th class="num">{{.Source.L.Actual}}</th>
+    </tr>
+  </thead>
+  <tbody>
+    {{range .Source.Rows}}
+    <tr>
+      <td>{{.Employee}}</td>
+      <td>{{.Date}}</td>
+      <td class="num">{{.ErrorCode}}</td>
+      <td class="num">{{.Target}}</td>
+      <td class="num">{{.Actual}}</td>
+    </tr>
+    {{end}}
+  </tbody>
+</table>
+{{end}}
