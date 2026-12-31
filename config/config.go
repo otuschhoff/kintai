@@ -118,7 +118,16 @@ type ServerConfig struct {
 	IdleTimeout       time.Duration `yaml:"idle_timeout"`
 	ShutdownTimeout   time.Duration `yaml:"shutdown_timeout"`
 	MaxBodyBytes      int64         `yaml:"max_body_bytes"`
+	ReadOnly          *bool         `yaml:"read_only"`
 	DevMode           bool          `yaml:"dev_mode"`
+}
+
+// EffectiveReadOnly reports whether read-only mode is active (defaults to true when omitted).
+func (s ServerConfig) EffectiveReadOnly() bool {
+	if s.ReadOnly == nil {
+		return true
+	}
+	return *s.ReadOnly
 }
 
 // StorageConfig selects the storage mode and configures MSSQL and/or pure-Go SQLite.

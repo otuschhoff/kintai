@@ -96,6 +96,8 @@ func newTestServer(t *testing.T) (*web.Server, *auth.SessionStore) {
 	var cfg config.Config
 	cfg.ApplyDefaults()
 	cfg.Server.AllowInsecureHTTP = true
+	readOnlyFalse := false
+	cfg.Server.ReadOnly = &readOnlyFalse
 
 	srv, err := web.NewServer(web.Dependencies{
 		Config:     cfg,
@@ -256,5 +258,55 @@ func TestWebExportAndSSENonBlocking(t *testing.T) {
 	}
 	if len(ch) == 0 {
 		t.Fatalf("expected buffered SSE events")
+	}
+}
+
+func TestDefaultServerIsReadOnlyAndAllowsReports(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	var cfg config.Config
+	cfg.ApplyDefaults()
+	cfg.Server.AllowInsecureHTTP = true
+	if !cfg.Server.EffectiveReadOnly() {
+		t.Fatalf("expected EffectiveReadOnly() == true by default")
+	}
+
+	sessions := auth.NewSessionStore(30*time.Minute, 8*time.Hour, 16, true, nil)
+	sess, err := sessions.Create(auth.Identity{Principal: "alice@corp.example.com", Role: auth.RoleEmployee, CompanyID: 1, EmployeeNo: 10})
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	srv, err := web.NewServer(web.Dependencies{
+		Config:   cfg,
+		Sessions: sessions,
+		PDF:      reports.NewPDFRenderer("", nil),
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer srv.Close()
+	if !srv.IsReadOnly() {
+		t.Fatalf("expected server to start in read-only mode by default")
+	}
+
+	// Mutating POST /api/v1/clock is rejected with 503.
+	req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/api/v1/clock", strings.NewReader(`{"action":"B1"}`))
+	req.AddCookie(authCookie(sessions, sess.ID))
+	req.Header.Set(auth.HeaderCSRF, sess.CSRFToken)
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("default read-only POST /api/v1/clock got %d, want 503", rec.Code)
+	}
+
+	// Non-mutating POST /api/v1/export still succeeds in read-only mode.
+	req = httptest.NewRequestWithContext(ctx, http.MethodPost, "/api/v1/export", strings.NewReader(`{"format":"csv","title":"RO","headers":["A"],"rows":[["1"]]}`))
+	req.AddCookie(authCookie(sessions, sess.ID))
+	req.Header.Set(auth.HeaderCSRF, sess.CSRFToken)
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("read-only POST /api/v1/export got %d, want 200", rec.Code)
 	}
 }

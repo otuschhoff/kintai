@@ -1,0 +1,30 @@
+[Unit]
+Description=kintai Time-Attendance & Leave-Management Web Service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=kintai
+Group=kintai
+ExecStart=/usr/local/bin/kintai serve --config /etc/kintai/config.yaml
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=25s
+
+# Security hardening
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/kintai
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+UMask=0027
+
+[Install]
+WantedBy=multi-user.target

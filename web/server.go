@@ -71,6 +71,7 @@ func NewServer(deps Dependencies) (*Server, error) {
 		deps: deps,
 		sse:  NewSSEHub(),
 	}
+	s.readOnly.Store(deps.Config.Server.EffectiveReadOnly())
 	mux := http.NewServeMux()
 	s.registerRoutes(mux)
 	s.handler = s.withMiddleware(mux)
@@ -154,12 +155,16 @@ func (s *Server) withMiddleware(next http.Handler) http.Handler {
 			w.Header().Set("Strict-Transport-Security", hstsValue)
 		}
 
-		if s.readOnly.Load() && isMutating(r.Method) && r.URL.Path != "/auth/logout" {
+		if s.readOnly.Load() && isMutating(r.Method) && !isReadOnlySafePost(r.URL.Path) {
 			writeDomainError(w, domain.ErrReadOnlyMode)
 			return
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+func isReadOnlySafePost(p string) bool {
+	return p == "/auth/logout" || p == "/api/v1/reports/pdf" || p == "/api/v1/export"
 }
 
 func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
