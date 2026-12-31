@@ -41,6 +41,7 @@ type Dependencies struct {
 	DB         *db.Handle
 	Store      *store.Store
 	Sessions   *auth.SessionStore
+	OIDC       *auth.OIDCHandler
 	SPNEGO     *auth.SPNEGOHandler
 	Attendance *attendance.Service
 	Leave      *leave.Service
@@ -112,8 +113,13 @@ func (s *Server) Close() {
 
 func (s *Server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /healthz", s.handleHealthz)
+	mux.HandleFunc("GET /api/v1/auth/providers", s.handleAuthProviders)
 	if s.deps.SPNEGO != nil {
 		mux.HandleFunc("GET /auth/spnego", s.deps.SPNEGO.HandleNegotiate)
+	}
+	if s.deps.OIDC != nil {
+		mux.HandleFunc("GET /auth/oidc/login", s.deps.OIDC.HandleLogin)
+		mux.HandleFunc("GET /auth/oidc/callback", s.deps.OIDC.HandleCallback)
 	}
 	mux.Handle("GET /api/v1/me", s.guard(auth.RoleEmployee, http.HandlerFunc(s.handleMe)))
 	mux.Handle("GET /api/v1/settings", s.guard(auth.RoleEmployee, http.HandlerFunc(s.handleGetSettings)))
@@ -185,6 +191,13 @@ func (s *Server) settingsPayload() map[string]any {
 		"notify_mode":         string(s.deps.Config.Notify.Mode),
 		"seki_bridge_enabled": s.deps.Config.SekiBridge.Enabled,
 	}
+}
+
+func (s *Server) handleAuthProviders(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]bool{
+		"spnego": s.deps.SPNEGO != nil,
+		"oidc":   s.deps.OIDC != nil,
+	})
 }
 
 func (s *Server) handleGetSettings(w http.ResponseWriter, _ *http.Request) {

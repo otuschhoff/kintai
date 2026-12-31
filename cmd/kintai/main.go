@@ -255,6 +255,12 @@ func serveApp(ctx context.Context, logger *slog.Logger, cfg config.Config) error
 		cfg.Auth.SessionIdleTTL, cfg.Auth.SessionAbsTTL,
 		cfg.Auth.MaxSessions, cfg.Server.AllowInsecureHTTP, nil,
 	)
+	oidcHandler, spnegoHandler, cleanupAuth, err := initAuthHandlers(ctx, cfg, sessions)
+	if err != nil {
+		return err
+	}
+	defer cleanupAuth()
+
 	leaveSvc := leave.NewService(st, nil)
 	attSvc := attendance.NewService(st, leaveSvc, auditor, nil)
 	appSvc := approval.NewService(st, leaveSvc, notifier, auditor, nil)
@@ -267,6 +273,8 @@ func serveApp(ctx context.Context, logger *slog.Logger, cfg config.Config) error
 		DB:         handle,
 		Store:      st,
 		Sessions:   sessions,
+		OIDC:       oidcHandler,
+		SPNEGO:     spnegoHandler,
 		Attendance: attSvc,
 		Leave:      leaveSvc,
 		Approval:   appSvc,
@@ -317,6 +325,69 @@ func serveApp(ctx context.Context, logger *slog.Logger, cfg config.Config) error
 		}
 		return fmt.Errorf("http server exited: %w", srvErr)
 	}
+}
+
+func initAuthHandlers(
+	ctx context.Context,
+	cfg config.Config,
+	sessions *auth.SessionStore,
+) (*auth.OIDCHandler, *auth.SPNEGOHandler, func(), error) {
+	var oidcHandler *auth.OIDCHandler
+	if cfg.Auth.OIDC.Enabled {
+		issuer := strings.TrimSpace(cfg.Auth.OIDC.IssuerURL)
+		if issuer == "" && strings.TrimSpace(cfg.Auth.OIDC.TenantID) != "" {
+			issuer = fmt.Sprintf("https://login.microsoftonline.com/%s/v2.0", strings.TrimSpace(cfg.Auth.OIDC.TenantID))
+		}
+		secret := ""
+		if envName := strings.TrimSpace(cfg.Auth.OIDC.ClientSecretEnv); envName != "" {
+			secret = os.Getenv(envName)
+		}
+		oidcHandler = auth.NewOIDCHandler(auth.OIDCHandlerOptions{
+			IssuerURL:    issuer,
+			ClientID:     cfg.Auth.OIDC.ClientID,
+			ClientSecret: secret,
+			RedirectURL:  cfg.Auth.OIDC.RedirectURL,
+			Mapper: auth.NewRoleMapper(
+				cfg.Auth.OIDC.EmployeeGroups,
+				cfg.Auth.OIDC.ManagerGroups,
+				cfg.Auth.OIDC.HRGroups,
+				cfg.Auth.OIDC.AdminGroups,
+			),
+			SecureCookie: !cfg.Server.AllowInsecureHTTP,
+		}, sessions)
+	}
+
+	if !cfg.Auth.SPNEGO.Enabled {
+		return oidcHandler, nil, func() {}, nil
+	}
+
+	verifier, err := auth.NewAdkitAcceptor(cfg.Auth.SPNEGO.KeytabPath, cfg.Auth.SPNEGO.ServicePrincipal)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("init spnego verifier: %w", err)
+	}
+	adDomain := strings.TrimSpace(cfg.Auth.SPNEGO.Domain)
+	if adDomain == "" {
+		adDomain = strings.TrimSpace(cfg.Storage.MSSQL.Realm)
+	}
+	authorizer, err := auth.NewADGroupAuthorizer(auth.ADGroupAuthorizerOptions{
+		Domain:         adDomain,
+		KeytabFile:     cfg.Auth.SPNEGO.KeytabPath,
+		AdminGroups:    cfg.Auth.SPNEGO.AdminGroups,
+		HRGroups:       cfg.Auth.SPNEGO.HRGroups,
+		ManagerGroups:  cfg.Auth.SPNEGO.ManagerGroups,
+		EmployeeGroups: cfg.Auth.SPNEGO.EmployeeGroups,
+	})
+	if err != nil {
+		_ = verifier.Close()
+		return nil, nil, nil, fmt.Errorf("init spnego authorizer: %w", err)
+	}
+	cleanup := func() {
+		shutCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), config.DefaultShutdownTimeout)
+		defer cancel()
+		_ = authorizer.Close(shutCtx)
+		_ = verifier.Close()
+	}
+	return oidcHandler, auth.NewSPNEGOHandler(verifier, authorizer, sessions, time.Now), cleanup, nil
 }
 
 func openPrimaryDB(ctx context.Context, cfg config.Config) (*db.Handle, error) {

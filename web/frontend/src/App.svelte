@@ -26,6 +26,8 @@
   let sseLive = $state(false);
   let me = $state<MeResponse | null>(null);
   let settings = $state<SettingsResponse | null>(null);
+  let authProviders = $state<{ spnego: boolean; oidc: boolean }>({ spnego: false, oidc: false });
+  let authChecked = $state(false);
   let savingReadOnly = $state(false);
   let dashboard = $state<DashboardResponse | null>(null);
   let timesheet = $state<MonthlyTimesheet | null>(null);
@@ -47,9 +49,44 @@
     try {
       me = await api.me();
       settings = await api.settings().catch(() => null);
+      authChecked = true;
       await loadDashboard();
+      return;
     } catch {
       me = null;
+    }
+    try {
+      const pResp = await fetch('/api/v1/auth/providers', { credentials: 'same-origin' });
+      if (pResp.ok) {
+        authProviders = (await pResp.json()) as { spnego: boolean; oidc: boolean };
+      }
+      if (authProviders.spnego) {
+        const sResp = await fetch('/auth/spnego', { credentials: 'same-origin' });
+        if (sResp.ok) {
+          me = await api.me();
+          settings = await api.settings().catch(() => null);
+          authChecked = true;
+          await loadDashboard();
+          return;
+        }
+      }
+    } catch {
+      // leave unauthenticated so sign-in controls are displayed
+    }
+    authChecked = true;
+  }
+
+  async function signInSPNEGO(): Promise<void> {
+    errorBanner = '';
+    try {
+      const resp = await fetch('/auth/spnego', { credentials: 'same-origin' });
+      if (!resp.ok) {
+        errorBanner = `Kerberos SSO failed (HTTP ${resp.status})`;
+        return;
+      }
+      await loadSession();
+    } catch (e) {
+      errorBanner = e instanceof Error ? e.message : 'Kerberos SSO failed';
     }
   }
 
@@ -277,7 +314,39 @@
 
     <div class="flex-1 flex min-h-0">
       <main class="flex-1 p-4 md:p-6 overflow-y-auto space-y-4">
-        {#if active === 'dashboard'}
+        {#if authChecked && !me}
+          <div
+            class="max-w-md mx-auto mt-10 rounded-xl border p-6 space-y-4 text-center"
+            style="background-color: var(--bg-main); border-color: var(--border-color);"
+          >
+            <div class="flex justify-center"><KintaiLogo size={56} /></div>
+            <div>
+              <h1 class="text-lg font-bold">{i18n.t('app.title')}</h1>
+              <p class="text-xs mt-1" style="color: var(--text-muted);">{i18n.t('app.subtitle')}</p>
+            </div>
+            <div class="flex flex-col gap-2">
+              {#if authProviders.spnego}
+                <button
+                  type="button"
+                  onclick={signInSPNEGO}
+                  class="w-full rounded-lg px-4 py-2 text-sm font-semibold text-slate-950"
+                  style="background-color: var(--accent);"
+                >
+                  Sign in with Kerberos SSO (SPNEGO)
+                </button>
+              {/if}
+              {#if authProviders.oidc}
+                <a
+                  href="/auth/oidc/login"
+                  class="w-full inline-block rounded-lg border px-4 py-2 text-sm font-medium"
+                  style="border-color: var(--border-color);"
+                >
+                  Sign in with Microsoft Entra ID (OIDC)
+                </a>
+              {/if}
+            </div>
+          </div>
+        {:else if active === 'dashboard'}
           <h1 class="text-lg font-bold">{i18n.t('nav.dashboard')}</h1>
           <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
             <div class="rounded-xl border p-4" style="background-color: var(--bg-main); border-color: var(--border-color);">
