@@ -35,6 +35,7 @@ type OIDCHandlerOptions struct {
 	ClientSecret string
 	RedirectURL  string
 	Mapper       RoleMapper
+	Binder       IdentityBinder
 	SecureCookie bool
 	HTTPClient   *http.Client
 	Now          func() time.Time
@@ -233,6 +234,9 @@ func (h *OIDCHandler) HandleCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if h.opts.Binder != nil {
+		identity = h.opts.Binder(r.Context(), identity)
+	}
 	sess, err := h.sessions.Create(identity)
 	if err != nil {
 		http.Error(w, "failed to create session", http.StatusInternalServerError)

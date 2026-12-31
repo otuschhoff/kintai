@@ -80,14 +80,15 @@ func (r Role) AtLeast(required Role) bool {
 
 // Identity describes an authenticated kintai user bound to an enterprise principal and employee record.
 type Identity struct {
-	Principal   string `json:"principal"`
-	DisplayName string `json:"display_name"`
-	Email       string `json:"email"`
-	Role        Role   `json:"role"`
-	CompanyID   int    `json:"company_id,omitempty"`
-	EmployeeNo  int    `json:"employee_no,omitempty"`
-	WebUserID   int    `json:"web_user_id,omitempty"`
-	Provider    string `json:"provider"`
+	Principal      string `json:"principal"`
+	DisplayName    string `json:"display_name"`
+	Email          string `json:"email"`
+	Role           Role   `json:"role"`
+	CompanyID      int    `json:"company_id,omitempty"`
+	EmployeeNo     int    `json:"employee_no,omitempty"`
+	WebUserID      int    `json:"web_user_id,omitempty"`
+	Provider       string `json:"provider"`
+	ImpersonatedBy string `json:"impersonated_by,omitempty"`
 }
 
 // ActorLabel returns a stable, non-empty audit identifier for id.

@@ -53,17 +53,29 @@ type cachedADIdentity struct {
 	expiresAt   time.Time
 }
 
+// IdentityBinder enriches an authenticated [Identity] with HR employee linkage
+// (CompanyID, EmployeeNo, WebUserID) when a matching employee record exists.
+type IdentityBinder func(ctx context.Context, id Identity) Identity
+
 // SPNEGOHandler implements RFC 4559 HTTP Negotiate (Kerberos/GSSAPI only — NTLM rejected fail-closed)
 // with singleflight-coalesced, TTL-cached group authorization.
 type SPNEGOHandler struct {
 	verifier   NegotiateVerifier
 	authorizer GroupAuthorizer
 	sessions   *SessionStore
+	binder     IdentityBinder
 	now        func() time.Time
 
 	sf      singleflight.Group
 	cacheMu sync.Mutex
 	cache   map[string]cachedADIdentity
+}
+
+// SetIdentityBinder configures an optional [IdentityBinder] to attach HR employee keys on login.
+func (h *SPNEGOHandler) SetIdentityBinder(binder IdentityBinder) {
+	if h != nil {
+		h.binder = binder
+	}
 }
 
 // NewSPNEGOHandler constructs an [SPNEGOHandler].
@@ -128,6 +140,9 @@ func (h *SPNEGOHandler) HandleNegotiate(w http.ResponseWriter, r *http.Request) 
 		Email:       authRes.email,
 		Role:        authRes.role,
 		Provider:    providerSPNEGO,
+	}
+	if h.binder != nil {
+		id = h.binder(r.Context(), id)
 	}
 	sess, err := h.sessions.Create(id)
 	if err != nil {

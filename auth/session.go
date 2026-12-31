@@ -21,12 +21,27 @@ const (
 
 // Session represents an active server-side authenticated session with its per-session CSRF token.
 type Session struct {
-	ID         string
-	CSRFToken  string
-	Identity   Identity
-	CreatedAt  time.Time
-	LastSeenAt time.Time
-	ExpiresAt  time.Time
+	ID               string
+	CSRFToken        string
+	Identity         Identity
+	OriginalIdentity *Identity
+	CreatedAt        time.Time
+	LastSeenAt       time.Time
+	ExpiresAt        time.Time
+}
+
+// RealIdentity returns the underlying authenticated admin identity when impersonating,
+// or the active Identity otherwise.
+func (s Session) RealIdentity() Identity {
+	if s.OriginalIdentity != nil {
+		return *s.OriginalIdentity
+	}
+	return s.Identity
+}
+
+// IsImpersonating reports whether this session is currently acting on behalf of another user.
+func (s Session) IsImpersonating() bool {
+	return s.OriginalIdentity != nil
 }
 
 // SessionStore is a bounded, LRU-evicted, concurrency-safe in-memory session store
@@ -162,6 +177,76 @@ func (s *SessionStore) Delete(sid string) {
 		delete(s.entries, sid)
 		s.lru.Remove(elem)
 	}
+}
+
+// StartImpersonation switches an active RoleAdmin session to act as target while
+// retaining the original admin identity for audit logging and StopImpersonation.
+func (s *SessionStore) StartImpersonation(sid string, target Identity) (Session, error) {
+	if strings.TrimSpace(sid) == "" {
+		return Session{}, ErrSessionNotFound
+	}
+	if target.Role == RoleNone {
+		target.Role = RoleEmployee
+	}
+	now := s.now().UTC()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	elem, ok := s.entries[sid]
+	if !ok {
+		return Session{}, ErrSessionNotFound
+	}
+	sess, ok := elem.Value.(Session)
+	if !ok {
+		return Session{}, ErrSessionNotFound
+	}
+	if now.After(sess.ExpiresAt) || now.Sub(sess.LastSeenAt) > s.idleTTL {
+		delete(s.entries, sid)
+		s.lru.Remove(elem)
+		return Session{}, ErrSessionNotFound
+	}
+	realAdmin := sess.RealIdentity()
+	if realAdmin.Role != RoleAdmin {
+		return Session{}, ErrForbidden
+	}
+	if sess.OriginalIdentity == nil {
+		origCopy := sess.Identity
+		sess.OriginalIdentity = &origCopy
+	}
+	target.ImpersonatedBy = realAdmin.Principal
+	sess.Identity = target
+	sess.LastSeenAt = now
+	elem.Value = sess
+	s.lru.MoveToFront(elem)
+	return sess, nil
+}
+
+// StopImpersonation restores the original admin identity on an impersonating session.
+func (s *SessionStore) StopImpersonation(sid string) (Session, error) {
+	if strings.TrimSpace(sid) == "" {
+		return Session{}, ErrSessionNotFound
+	}
+	now := s.now().UTC()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	elem, ok := s.entries[sid]
+	if !ok {
+		return Session{}, ErrSessionNotFound
+	}
+	sess, ok := elem.Value.(Session)
+	if !ok {
+		return Session{}, ErrSessionNotFound
+	}
+	if sess.OriginalIdentity == nil {
+		return sess, nil
+	}
+	sess.Identity = *sess.OriginalIdentity
+	sess.OriginalIdentity = nil
+	sess.LastSeenAt = now
+	elem.Value = sess
+	s.lru.MoveToFront(elem)
+	return sess, nil
 }
 
 // ValidateCSRF performs a constant-time comparison between sess.CSRFToken and provided.

@@ -20,7 +20,19 @@ export interface MeResponse {
   identity: Identity;
   csrf_token: string;
   role_name: RoleName;
+  is_admin?: boolean;
+  impersonating?: boolean;
+  original_principal?: string;
   read_only: boolean;
+}
+
+export interface EmployeeSummary {
+  key: EmployeeKey;
+  first_name: string;
+  last_name: string;
+  email: string;
+  department: string;
+  active: boolean;
 }
 
 export interface BookingDay {
@@ -51,19 +63,22 @@ export interface VacationBalance {
 }
 
 export interface DashboardResponse {
-  employee: {
+  unbound?: boolean;
+  principal?: string;
+  role_name?: string;
+  employee?: {
     key: EmployeeKey;
     first_name: string;
     last_name: string;
     department: string;
   };
-  date: string;
-  status: string;
-  live_elapsed_minutes: number;
-  today: BookingDay;
-  flextime_total_minutes: number;
-  vacation: VacationBalance;
-  negative_leave_warning: boolean;
+  date?: string;
+  status?: string;
+  live_elapsed_minutes?: number;
+  today?: BookingDay;
+  flextime_total_minutes?: number;
+  vacation?: VacationBalance;
+  negative_leave_warning?: boolean;
 }
 
 export interface MonthlyTimesheet {

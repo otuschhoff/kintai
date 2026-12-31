@@ -1,5 +1,6 @@
 import type {
   DashboardResponse,
+  EmployeeSummary,
   MeResponse,
   MonthlyTimesheet,
   PresenceEntry,
@@ -88,6 +89,26 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify({ read_only: readOnly })
     });
+  },
+  searchEmployees(query: string): Promise<EmployeeSummary[]> {
+    const qs = new URLSearchParams({ active_only: 'true', limit: '25' });
+    if (query.trim()) qs.set('q', query.trim());
+    return requestJSON<EmployeeSummary[]>(`/api/v1/hr/employees?${qs.toString()}`);
+  },
+  async startImpersonation(companyID: number, employeeNo: number): Promise<MeResponse> {
+    const res = await requestJSON<MeResponse>('/api/v1/admin/impersonate', {
+      method: 'POST',
+      body: JSON.stringify({ company_id: companyID, employee_no: employeeNo })
+    });
+    setCSRFToken(res.csrf_token);
+    return res;
+  },
+  async stopImpersonation(): Promise<MeResponse> {
+    const res = await requestJSON<MeResponse>('/api/v1/admin/impersonate', {
+      method: 'DELETE'
+    });
+    setCSRFToken(res.csrf_token);
+    return res;
   },
   async downloadExport(format: 'csv' | 'xlsx' | 'json', title: string, headers: string[], rows: string[][]): Promise<Blob> {
     const reqHeaders = new Headers({ 'Content-Type': 'application/json' });

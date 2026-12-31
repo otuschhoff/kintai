@@ -219,6 +219,35 @@ func (s *Store) DeleteEmployeeSlice(ctx context.Context, tx Executor, key domain
 	return nil
 }
 
+// GetEmployeeByEmail resolves the current effective-dated active employee matching email.
+func (s *Store) GetEmployeeByEmail(ctx context.Context, tx Executor, email string) (domain.Employee, error) {
+	mail := strings.TrimSpace(email)
+	if mail == "" {
+		return domain.Employee{}, domain.ErrNotFound
+	}
+	const q = `
+		SELECT p.PEFINR, p.PENR, p.PEGUELTIG_AB, COALESCE(p.PEVNAME, ''), COALESCE(p.PENAME, ''),
+		       COALESCE(p.PEMAIL, ''), p.PEAKTIV, p.PEEIN, p.PEAUS, p.PEGEB,
+		       COALESCE(p.PEABT, ''), COALESCE(p.PEKST, ''), COALESCE(p.PEGRP, ''),
+		       COALESCE(p.PEAUSWEIS, ''), COALESCE(p.PETERMINAL, ''),
+		       COALESCE(p.PETARIF, 0), COALESCE(p.PEUG, 0), COALESCE(p.PEFEIER, 0)
+		FROM PERSONAL p
+		WHERE LOWER(COALESCE(p.PEMAIL, '')) = LOWER(@p1) AND p.PEAKTIV = 1
+		ORDER BY p.PEGUELTIG_AB DESC`
+	rows, err := s.queryRows(ctx, tx, q, mail)
+	if err != nil {
+		return domain.Employee{}, fmt.Errorf("query employee by email: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	if !rows.Next() {
+		if rErr := rows.Err(); rErr != nil {
+			return domain.Employee{}, fmt.Errorf("iterate employee by email: %w", rErr)
+		}
+		return domain.Employee{}, domain.ErrNotFound
+	}
+	return scanEmployee(rows)
+}
+
 // GetWebUserByUsername resolves a legacy WEBBENUTZER record by case-insensitive WBNAME.
 func (s *Store) GetWebUserByUsername(ctx context.Context, tx Executor, username string) (domain.WebUser, error) {
 	const q = `

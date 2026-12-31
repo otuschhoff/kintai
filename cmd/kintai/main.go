@@ -261,7 +261,7 @@ func serveApp(ctx context.Context, logger *slog.Logger, cfg config.Config) error
 		cfg.Auth.SessionIdleTTL, cfg.Auth.SessionAbsTTL,
 		cfg.Auth.MaxSessions, cfg.Server.AllowInsecureHTTP, nil,
 	)
-	oidcHandler, spnegoHandler, cleanupAuth, err := initAuthHandlers(ctx, cfg, sessions)
+	oidcHandler, spnegoHandler, cleanupAuth, err := initAuthHandlers(ctx, cfg, sessions, newIdentityBinder(st))
 	if err != nil {
 		return err
 	}
@@ -334,10 +334,47 @@ func serveApp(ctx context.Context, logger *slog.Logger, cfg config.Config) error
 	}
 }
 
+func identityLookupCandidates(id auth.Identity) []string {
+	var out []string
+	if bare, _, ok := strings.Cut(strings.TrimSpace(id.Principal), "@"); ok && bare != "" {
+		out = append(out, bare)
+	}
+	if p := strings.TrimSpace(id.Principal); p != "" {
+		out = append(out, p)
+	}
+	if em := strings.TrimSpace(id.Email); em != "" {
+		out = append(out, em)
+	}
+	return out
+}
+
+func newIdentityBinder(st *store.Store) auth.IdentityBinder {
+	return func(ctx context.Context, id auth.Identity) auth.Identity {
+		if st == nil || (id.CompanyID > 0 && id.EmployeeNo > 0) {
+			return id
+		}
+		for _, cand := range identityLookupCandidates(id) {
+			wu, err := st.GetWebUserByUsername(ctx, nil, cand)
+			if err == nil && wu.Employee.CompanyID > 0 && wu.Employee.EmployeeNo > 0 {
+				id.CompanyID = wu.Employee.CompanyID
+				id.EmployeeNo = wu.Employee.EmployeeNo
+				id.WebUserID = wu.ID
+				return id
+			}
+		}
+		if emp, err := st.GetEmployeeByEmail(ctx, nil, id.Email); err == nil && emp.Key.CompanyID > 0 && emp.Key.EmployeeNo > 0 {
+			id.CompanyID = emp.Key.CompanyID
+			id.EmployeeNo = emp.Key.EmployeeNo
+		}
+		return id
+	}
+}
+
 func initAuthHandlers(
 	ctx context.Context,
 	cfg config.Config,
 	sessions *auth.SessionStore,
+	binder auth.IdentityBinder,
 ) (*auth.OIDCHandler, *auth.SPNEGOHandler, func(), error) {
 	var oidcHandler *auth.OIDCHandler
 	if cfg.Auth.OIDC.Enabled {
@@ -360,6 +397,7 @@ func initAuthHandlers(
 				cfg.Auth.OIDC.HRGroups,
 				cfg.Auth.OIDC.AdminGroups,
 			),
+			Binder:       binder,
 			SecureCookie: !cfg.Server.AllowInsecureHTTP,
 		}, sessions)
 	}
@@ -394,7 +432,9 @@ func initAuthHandlers(
 		_ = authorizer.Close(shutCtx)
 		_ = verifier.Close()
 	}
-	return oidcHandler, auth.NewSPNEGOHandler(verifier, authorizer, sessions, time.Now), cleanup, nil
+	spnegoHandler := auth.NewSPNEGOHandler(verifier, authorizer, sessions, time.Now)
+	spnegoHandler.SetIdentityBinder(binder)
+	return oidcHandler, spnegoHandler, cleanup, nil
 }
 
 func openArchiveDB(ctx context.Context, cfg config.Config) (*db.Handle, func(), error) {

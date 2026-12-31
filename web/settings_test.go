@@ -89,3 +89,68 @@ func TestSettingsReadOnlyDefaultAndAdminToggle(t *testing.T) {
 		t.Fatalf("audit log missing expected settings.read_only entry: %s", auditBuf.String())
 	}
 }
+
+func TestAdminImpersonationAndUnboundDashboard(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	srv, sessions := newTestServer(t)
+	srv.EnterReadOnly() // impersonation must work even in read-only mode
+
+	adminSess, err := sessions.Create(auth.Identity{Principal: "root", Role: auth.RoleAdmin})
+	if err != nil {
+		t.Fatalf("create admin session: %v", err)
+	}
+	empSess, err := sessions.Create(auth.Identity{Principal: "alice", Role: auth.RoleEmployee, CompanyID: 1, EmployeeNo: 10})
+	if err != nil {
+		t.Fatalf("create emp session: %v", err)
+	}
+
+	// 1. Unbound admin gets 200 {"unbound": true} on /api/v1/dashboard (no company_id validation error).
+	reqDash := httptest.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1/api/v1/dashboard", nil)
+	reqDash.AddCookie(authCookie(sessions, adminSess.ID))
+	recDash := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recDash, reqDash)
+	if recDash.Code != http.StatusOK || !strings.Contains(recDash.Body.String(), `"unbound":true`) {
+		t.Fatalf("unbound admin dashboard = (%d, %s), want 200 with unbound=true", recDash.Code, recDash.Body.String())
+	}
+
+	// 2. Non-admin cannot impersonate (403).
+	reqEmpImp := httptest.NewRequestWithContext(ctx, http.MethodPost, "http://127.0.0.1/api/v1/admin/impersonate", strings.NewReader(`{"company_id":1,"employee_no":10}`))
+	reqEmpImp.AddCookie(authCookie(sessions, empSess.ID))
+	reqEmpImp.Header.Set(auth.HeaderCSRF, empSess.CSRFToken)
+	recEmpImp := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recEmpImp, reqEmpImp)
+	if recEmpImp.Code != http.StatusForbidden {
+		t.Fatalf("employee impersonate status = %d, want 403", recEmpImp.Code)
+	}
+
+	// 3. Admin starts impersonating (1, 10) while read_only=true.
+	reqStart := httptest.NewRequestWithContext(ctx, http.MethodPost, "http://127.0.0.1/api/v1/admin/impersonate", strings.NewReader(`{"company_id":1,"employee_no":10}`))
+	reqStart.AddCookie(authCookie(sessions, adminSess.ID))
+	reqStart.Header.Set(auth.HeaderCSRF, adminSess.CSRFToken)
+	recStart := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recStart, reqStart)
+	if recStart.Code != http.StatusOK || !strings.Contains(recStart.Body.String(), `"impersonating":true`) {
+		t.Fatalf("start impersonation = (%d, %s), want 200 impersonating=true", recStart.Code, recStart.Body.String())
+	}
+
+	// 4. Dashboard now serves employee (1, 10)'s real data!
+	reqImpDash := httptest.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1/api/v1/dashboard", nil)
+	reqImpDash.AddCookie(authCookie(sessions, adminSess.ID))
+	recImpDash := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recImpDash, reqImpDash)
+	if recImpDash.Code != http.StatusOK || strings.Contains(recImpDash.Body.String(), `"unbound":true`) {
+		t.Fatalf("impersonated dashboard = (%d, %s), want employee dashboard", recImpDash.Code, recImpDash.Body.String())
+	}
+
+	// 5. Stop impersonation restores admin session.
+	reqStop := httptest.NewRequestWithContext(ctx, http.MethodDelete, "http://127.0.0.1/api/v1/admin/impersonate", nil)
+	reqStop.AddCookie(authCookie(sessions, adminSess.ID))
+	reqStop.Header.Set(auth.HeaderCSRF, adminSess.CSRFToken)
+	recStop := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recStop, reqStop)
+	if recStop.Code != http.StatusOK || !strings.Contains(recStop.Body.String(), `"role_name":"admin"`) || !strings.Contains(recStop.Body.String(), `"impersonating":false`) {
+		t.Fatalf("stop impersonation = (%d, %s), want restored admin", recStop.Code, recStop.Body.String())
+	}
+}

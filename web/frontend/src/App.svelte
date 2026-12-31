@@ -14,6 +14,7 @@
   import {
     formatMinutes,
     type DashboardResponse,
+    type EmployeeSummary,
     type MeResponse,
     type MonthlyTimesheet,
     type NavSection,
@@ -29,6 +30,9 @@
   let authProviders = $state<{ spnego: boolean; oidc: boolean }>({ spnego: false, oidc: false });
   let authChecked = $state(false);
   let savingReadOnly = $state(false);
+  let impQuery = $state('');
+  let impResults = $state<EmployeeSummary[]>([]);
+  let impBusy = $state(false);
   let dashboard = $state<DashboardResponse | null>(null);
   let timesheet = $state<MonthlyTimesheet | null>(null);
   let presence = $state<PresenceEntry[]>([]);
@@ -44,6 +48,50 @@
 
   const isReadOnly = $derived(settings?.read_only ?? me?.read_only ?? true);
   const roleName = $derived(me?.role_name ?? 'employee');
+  const isRealAdmin = $derived(Boolean(me?.is_admin) || roleName === 'admin');
+
+  async function searchImpersonationTargets(): Promise<void> {
+    if (!isRealAdmin) return;
+    errorBanner = '';
+    try {
+      impResults = await api.searchEmployees(impQuery);
+    } catch (e) {
+      errorBanner = e instanceof Error ? e.message : 'Employee search failed';
+    }
+  }
+
+  async function handleStartImpersonation(companyID: number, employeeNo: number): Promise<void> {
+    if (!isRealAdmin || impBusy) return;
+    impBusy = true;
+    errorBanner = '';
+    statusBanner = '';
+    try {
+      me = await api.startImpersonation(companyID, employeeNo);
+      impResults = [];
+      active = 'dashboard';
+      await loadDashboard();
+    } catch (e) {
+      errorBanner = e instanceof Error ? e.message : 'Impersonation failed';
+    } finally {
+      impBusy = false;
+    }
+  }
+
+  async function handleStopImpersonation(): Promise<void> {
+    if (!me?.impersonating || impBusy) return;
+    impBusy = true;
+    errorBanner = '';
+    statusBanner = '';
+    try {
+      me = await api.stopImpersonation();
+      active = 'dashboard';
+      await loadDashboard();
+    } catch (e) {
+      errorBanner = e instanceof Error ? e.message : 'Failed to stop impersonation';
+    } finally {
+      impBusy = false;
+    }
+  }
 
   async function loadSession(): Promise<void> {
     try {
@@ -296,6 +344,22 @@
       </div>
     </header>
 
+    {#if me?.impersonating}
+      <div class="flex items-center justify-between gap-2 px-4 py-2 text-xs font-medium bg-indigo-500/20 text-indigo-300 border-b border-indigo-500/40">
+        <span>
+          Impersonating <strong>{me.identity.display_name || me.identity.principal}</strong>
+          ({me.identity.company_id}/{me.identity.employee_no}) — admin: {me.original_principal}
+        </span>
+        <button
+          type="button"
+          disabled={impBusy}
+          onclick={handleStopImpersonation}
+          class="rounded-md border border-indigo-400/50 px-2.5 py-0.5 text-xs font-semibold hover:bg-indigo-500/30"
+        >
+          Stop Impersonating
+        </button>
+      </div>
+    {/if}
     {#if isReadOnly}
       <div class="px-4 py-2 text-xs font-medium bg-amber-500/15 text-amber-400 border-b border-amber-500/30">
         {i18n.t('label.read_only')}
@@ -348,27 +412,87 @@
           </div>
         {:else if active === 'dashboard'}
           <h1 class="text-lg font-bold">{i18n.t('nav.dashboard')}</h1>
-          <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-            <div class="rounded-xl border p-4" style="background-color: var(--bg-main); border-color: var(--border-color);">
-              <div class="text-xs" style="color: var(--text-muted);">{i18n.t('label.status')}</div>
-              <div class="mt-2"><StatusBadge status={dashboard?.status ?? 'clocked_out'} /></div>
-            </div>
-            <div class="rounded-xl border p-4" style="background-color: var(--bg-main); border-color: var(--border-color);">
-              <div class="text-xs" style="color: var(--text-muted);">{i18n.t('label.elapsed_today')}</div>
-              <div class="mt-1 text-xl font-bold tabular-nums">{formatMinutes(dashboard?.live_elapsed_minutes ?? 0)}</div>
-            </div>
-            <div class="rounded-xl border p-4" style="background-color: var(--bg-main); border-color: var(--border-color);">
-              <div class="text-xs" style="color: var(--text-muted);">{i18n.t('label.flextime')}</div>
-              <div class="mt-1 text-xl font-bold tabular-nums">{formatMinutes(dashboard?.flextime_total_minutes ?? 0, true)}</div>
-            </div>
-            <div class="rounded-xl border p-4" style="background-color: var(--bg-main); border-color: var(--border-color);">
-              <div class="text-xs" style="color: var(--text-muted);">{i18n.t('label.vacation_remaining')}</div>
-              <div class="mt-1 text-xl font-bold tabular-nums">{dashboard?.vacation.remaining ?? '0.00'} d</div>
-              {#if dashboard?.negative_leave_warning}
-                <div class="mt-1 text-xs text-amber-400">{i18n.t('label.negative_leave_warn')}</div>
+          {#if dashboard?.unbound}
+            <div
+              class="max-w-2xl rounded-xl border p-5 space-y-4"
+              style="background-color: var(--bg-main); border-color: var(--border-color);"
+            >
+              <div>
+                <h2 class="text-sm font-bold">Admin Console ({me?.identity.principal})</h2>
+                <p class="text-xs mt-1" style="color: var(--text-muted);">
+                  This account is signed in with the <strong>{roleName}</strong> role and has no linked personal HR employee record.
+                  Use the navigation menu or impersonate an employee below to view their dashboard, timesheet, and leave balances.
+                </p>
+              </div>
+              {#if isRealAdmin}
+                <form
+                  onsubmit={(e) => {
+                    e.preventDefault();
+                    searchImpersonationTargets();
+                  }}
+                  class="flex gap-2"
+                >
+                  <input
+                    type="text"
+                    bind:value={impQuery}
+                    placeholder="Search employee name or email to impersonate..."
+                    class="flex-1 rounded-lg border px-2.5 py-1.5 text-xs bg-transparent"
+                    style="border-color: var(--border-color);"
+                  />
+                  <button
+                    type="submit"
+                    class="rounded-lg px-3 py-1.5 text-xs font-semibold text-slate-950"
+                    style="background-color: var(--accent);"
+                  >
+                    Search
+                  </button>
+                </form>
+                {#if impResults.length > 0}
+                  <div class="divide-y rounded-lg border text-xs" style="border-color: var(--border-color);">
+                    {#each impResults as emp}
+                      <div class="flex items-center justify-between gap-2 px-3 py-2">
+                        <div>
+                          <div class="font-medium">{emp.first_name} {emp.last_name}</div>
+                          <div style="color: var(--text-muted);">{emp.department} · {emp.key.company_id}/{emp.key.employee_no} {emp.email ? `· ${emp.email}` : ''}</div>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={impBusy}
+                          onclick={() => handleStartImpersonation(emp.key.company_id, emp.key.employee_no)}
+                          class="rounded-md border px-2.5 py-1 font-medium hover:opacity-80"
+                          style="border-color: var(--border-color);"
+                        >
+                          Impersonate
+                        </button>
+                      </div>
+                    {/each}
+                  </div>
+                {/if}
               {/if}
             </div>
-          </div>
+          {:else}
+            <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+              <div class="rounded-xl border p-4" style="background-color: var(--bg-main); border-color: var(--border-color);">
+                <div class="text-xs" style="color: var(--text-muted);">{i18n.t('label.status')}</div>
+                <div class="mt-2"><StatusBadge status={dashboard?.status ?? 'clocked_out'} /></div>
+              </div>
+              <div class="rounded-xl border p-4" style="background-color: var(--bg-main); border-color: var(--border-color);">
+                <div class="text-xs" style="color: var(--text-muted);">{i18n.t('label.elapsed_today')}</div>
+                <div class="mt-1 text-xl font-bold tabular-nums">{formatMinutes(dashboard?.live_elapsed_minutes ?? 0)}</div>
+              </div>
+              <div class="rounded-xl border p-4" style="background-color: var(--bg-main); border-color: var(--border-color);">
+                <div class="text-xs" style="color: var(--text-muted);">{i18n.t('label.flextime')}</div>
+                <div class="mt-1 text-xl font-bold tabular-nums">{formatMinutes(dashboard?.flextime_total_minutes ?? 0, true)}</div>
+              </div>
+              <div class="rounded-xl border p-4" style="background-color: var(--bg-main); border-color: var(--border-color);">
+                <div class="text-xs" style="color: var(--text-muted);">{i18n.t('label.vacation_remaining')}</div>
+                <div class="mt-1 text-xl font-bold tabular-nums">{dashboard?.vacation?.remaining ?? '0.00'} d</div>
+                {#if dashboard?.negative_leave_warning}
+                  <div class="mt-1 text-xs text-amber-400">{i18n.t('label.negative_leave_warn')}</div>
+                {/if}
+              </div>
+            </div>
+          {/if}
         {:else if active === 'clock'}
           <h1 class="text-lg font-bold">{i18n.t('nav.clock')}</h1>
           <div class="grid grid-cols-2 sm:grid-cols-4 gap-3 max-w-2xl">
@@ -576,6 +700,73 @@
                 <dd class="font-medium">{settings?.notify_mode ?? '—'}</dd>
               </dl>
             </section>
+
+            {#if isRealAdmin}
+              <section
+                class="rounded-xl border p-4 space-y-3"
+                style="background-color: var(--bg-main); border-color: var(--border-color);"
+              >
+                <h2 class="text-sm font-bold">Impersonate User (Admin)</h2>
+                <p class="text-xs" style="color: var(--text-muted);">
+                  View kintai as another employee (works even in read-only mode; audited under your admin principal).
+                </p>
+                {#if me?.impersonating}
+                  <button
+                    type="button"
+                    disabled={impBusy}
+                    onclick={handleStopImpersonation}
+                    class="rounded-lg border px-3 py-1.5 text-xs font-semibold"
+                    style="border-color: var(--border-color);"
+                  >
+                    Stop Impersonating ({me.identity.display_name || me.identity.principal})
+                  </button>
+                {:else}
+                  <form
+                    onsubmit={(e) => {
+                      e.preventDefault();
+                      searchImpersonationTargets();
+                    }}
+                    class="flex gap-2"
+                  >
+                    <input
+                      type="text"
+                      bind:value={impQuery}
+                      placeholder="Name or email..."
+                      class="flex-1 rounded-lg border px-2.5 py-1.5 text-xs bg-transparent"
+                      style="border-color: var(--border-color);"
+                    />
+                    <button
+                      type="submit"
+                      class="rounded-lg px-3 py-1.5 text-xs font-semibold text-slate-950"
+                      style="background-color: var(--accent);"
+                    >
+                      Search
+                    </button>
+                  </form>
+                  {#if impResults.length > 0}
+                    <div class="divide-y rounded-lg border text-xs" style="border-color: var(--border-color);">
+                      {#each impResults as emp}
+                        <div class="flex items-center justify-between gap-2 px-3 py-2">
+                          <div>
+                            <div class="font-medium">{emp.first_name} {emp.last_name}</div>
+                            <div style="color: var(--text-muted);">{emp.department} · {emp.key.company_id}/{emp.key.employee_no}</div>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={impBusy}
+                            onclick={() => handleStartImpersonation(emp.key.company_id, emp.key.employee_no)}
+                            class="rounded-md border px-2.5 py-1 font-medium hover:opacity-80"
+                            style="border-color: var(--border-color);"
+                          >
+                            Impersonate
+                          </button>
+                        </div>
+                      {/each}
+                    </div>
+                  {/if}
+                {/if}
+              </section>
+            {/if}
           </div>
         {:else}
           <h1 class="text-lg font-bold">{i18n.t('nav.hradmin')}</h1>

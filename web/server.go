@@ -11,7 +11,9 @@ import (
 	"log/slog"
 	"net/http"
 	"runtime/debug"
+	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/otuschhoff/kintai/approval"
 	"github.com/otuschhoff/kintai/attendance"
@@ -125,6 +127,8 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	mux.Handle("GET /api/v1/me", s.guard(auth.RoleEmployee, http.HandlerFunc(s.handleMe)))
 	mux.Handle("GET /api/v1/settings", s.guard(auth.RoleEmployee, http.HandlerFunc(s.handleGetSettings)))
 	mux.Handle("PUT /api/v1/settings/read-only", s.guard(auth.RoleAdmin, http.HandlerFunc(s.handleSetReadOnly)))
+	mux.Handle("POST /api/v1/admin/impersonate", s.guard(auth.RoleAdmin, http.HandlerFunc(s.handleStartImpersonation)))
+	mux.Handle("DELETE /api/v1/admin/impersonate", s.guard(auth.RoleEmployee, http.HandlerFunc(s.handleStopImpersonation)))
 	mux.Handle("POST /auth/logout", s.guard(auth.RoleEmployee, http.HandlerFunc(s.handleLogout)))
 	mux.Handle("GET /api/v1/events", s.guard(auth.RoleEmployee, http.HandlerFunc(s.handleSSE)))
 
@@ -178,7 +182,8 @@ func isReadOnlySafePost(p string) bool {
 	return p == "/auth/logout" ||
 		p == "/api/v1/reports/pdf" ||
 		p == "/api/v1/export" ||
-		p == "/api/v1/settings/read-only"
+		p == "/api/v1/settings/read-only" ||
+		p == "/api/v1/admin/impersonate"
 }
 
 type readOnlySettingRequest struct {
@@ -248,18 +253,123 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) mePayload(sess auth.Session) map[string]any {
+	realID := sess.RealIdentity()
+	return map[string]any{
+		"identity":           sess.Identity,
+		"csrf_token":         sess.CSRFToken,
+		"role_name":          sess.Identity.Role.String(),
+		"is_admin":           realID.Role == auth.RoleAdmin,
+		"impersonating":      sess.IsImpersonating(),
+		"original_principal": realID.Principal,
+		jsonKeyReadOnly:      s.readOnly.Load(),
+	}
+}
+
 func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 	sess, err := s.deps.Sessions.FromRequest(r)
 	if err != nil {
 		writeJSONError(w, http.StatusUnauthorized, auth.ErrUnauthenticated.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"identity":      sess.Identity,
-		"csrf_token":    sess.CSRFToken,
-		"role_name":     sess.Identity.Role.String(),
-		jsonKeyReadOnly: s.readOnly.Load(),
-	})
+	writeJSON(w, http.StatusOK, s.mePayload(sess))
+}
+
+type impersonateRequest struct {
+	CompanyID  int `json:"company_id"`
+	EmployeeNo int `json:"employee_no"`
+}
+
+func (s *Server) handleStartImpersonation(w http.ResponseWriter, r *http.Request) {
+	if s.deps.Store == nil {
+		writeJSONError(w, http.StatusInternalServerError, "employee store unavailable")
+		return
+	}
+	sess, err := s.deps.Sessions.FromRequest(r)
+	if err != nil {
+		writeJSONError(w, http.StatusUnauthorized, auth.ErrUnauthenticated.Error())
+		return
+	}
+	var req impersonateRequest
+	if decErr := s.decodeJSON(w, r, &req); decErr != nil {
+		writeDomainError(w, decErr)
+		return
+	}
+	key := domain.EmployeeKey{CompanyID: req.CompanyID, EmployeeNo: req.EmployeeNo}
+	if valErr := key.Validate(); valErr != nil {
+		writeDomainError(w, valErr)
+		return
+	}
+	emp, err := s.deps.Store.GetCurrentEmployee(r.Context(), nil, key, time.Now().UTC())
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	displayName := strings.TrimSpace(emp.FirstName + " " + emp.LastName)
+	principal := emp.Email
+	if principal == "" {
+		principal = fmt.Sprintf("%d:%d", emp.Key.CompanyID, emp.Key.EmployeeNo)
+	}
+	target := auth.Identity{
+		Principal:   principal,
+		DisplayName: displayName,
+		Email:       emp.Email,
+		Role:        auth.RoleEmployee,
+		CompanyID:   emp.Key.CompanyID,
+		EmployeeNo:  emp.Key.EmployeeNo,
+		Provider:    "impersonation",
+	}
+	if emp.Email != "" {
+		if wu, wuErr := s.deps.Store.GetWebUserByUsername(r.Context(), nil, emp.Email); wuErr == nil {
+			target.WebUserID = wu.ID
+		}
+	}
+	realAdmin := sess.RealIdentity()
+	updated, err := s.deps.Sessions.StartImpersonation(sess.ID, target)
+	if err != nil {
+		writeJSONError(w, http.StatusForbidden, auth.ErrForbidden.Error())
+		return
+	}
+	if s.deps.Auditor != nil {
+		s.deps.Auditor.Record(r.Context(), audit.Event{
+			Actor:   realAdmin.Principal,
+			Role:    realAdmin.Role.String(),
+			Action:  "admin.impersonate.start",
+			Target:  fmt.Sprintf("%d:%d", key.CompanyID, key.EmployeeNo),
+			Outcome: audit.OutcomeSuccess,
+			Detail:  "impersonating " + displayName,
+		})
+	}
+	writeJSON(w, http.StatusOK, s.mePayload(updated))
+}
+
+func (s *Server) handleStopImpersonation(w http.ResponseWriter, r *http.Request) {
+	sess, err := s.deps.Sessions.FromRequest(r)
+	if err != nil {
+		writeJSONError(w, http.StatusUnauthorized, auth.ErrUnauthenticated.Error())
+		return
+	}
+	if !sess.IsImpersonating() || sess.RealIdentity().Role != auth.RoleAdmin {
+		writeJSONError(w, http.StatusForbidden, auth.ErrForbidden.Error())
+		return
+	}
+	prevTarget := sess.Identity.Principal
+	restored, err := s.deps.Sessions.StopImpersonation(sess.ID)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "failed to restore admin session")
+		return
+	}
+	if s.deps.Auditor != nil {
+		s.deps.Auditor.Record(r.Context(), audit.Event{
+			Actor:   restored.Identity.Principal,
+			Role:    restored.Identity.Role.String(),
+			Action:  "admin.impersonate.stop",
+			Target:  prevTarget,
+			Outcome: audit.OutcomeSuccess,
+			Detail:  "impersonation ended",
+		})
+	}
+	writeJSON(w, http.StatusOK, s.mePayload(restored))
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {

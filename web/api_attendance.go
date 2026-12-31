@@ -18,6 +18,14 @@ func (s *Server) registerAttendanceRoutes(mux *http.ServeMux) {
 
 func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 	actor := actorFromRequest(r)
+	if actor.CompanyID <= 0 || actor.EmployeeNo <= 0 {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"unbound":   true,
+			"principal": actor.Principal,
+			"role_name": actor.Role.String(),
+		})
+		return
+	}
 	emp := domain.EmployeeKey{CompanyID: actor.CompanyID, EmployeeNo: actor.EmployeeNo}
 	dash, err := s.deps.Attendance.GetDashboard(r.Context(), emp)
 	if err != nil {
