@@ -41,6 +41,7 @@ const (
 	templateDir  = "templates"
 	cssFileName  = "kintai.css"
 	flowFileName = "flow.json"
+	zeroHHMM     = "00:00"
 )
 
 //go:embed templates/*.html templates/*.css templates/*.json
@@ -330,14 +331,21 @@ func (r *PDFRenderer) buildInput(rt ReportType, locale string, sourceData map[st
 	}
 
 	loc := normalizeLocale(locale)
-	enriched := make(map[string]any, len(sourceData)+4)
+	enriched := map[string]any{
+		"Title":        LocalizedTitle(rt, loc),
+		"Subtitle":     "",
+		"EmployeeName": "",
+		"EmployeeKey":  "",
+		"Period":       "",
+		"Year":         r.now().UTC().Year(),
+		"TotalTarget":  zeroHHMM,
+		"TotalActual":  zeroHHMM,
+		"TotalBreak":   zeroHHMM,
+		"TotalBalance": zeroHHMM,
+		"Rows":         []map[string]any{},
+		"GeneratedAt":  r.now().UTC().Format("2006-01-02 15:04 UTC"),
+	}
 	maps.Copy(enriched, sourceData)
-	if _, ok := enriched["Title"]; !ok {
-		enriched["Title"] = LocalizedTitle(rt, loc)
-	}
-	if _, ok := enriched["GeneratedAt"]; !ok {
-		enriched["GeneratedAt"] = r.now().UTC().Format("2006-01-02 15:04 UTC")
-	}
 	enriched["L"] = LocalizedLabels(loc)
 
 	return csspdf.RenderInput{

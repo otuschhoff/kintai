@@ -1,0 +1,266 @@
+// Package web implements kintai's HTTPS/HTTP REST API, bounded SSE broadcaster,
+// security-header & panic-recovery middleware, read-only cutover drain hook,
+// and embedded Svelte 5 SPA asset serving.
+package web
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"runtime/debug"
+	"sync/atomic"
+
+	"github.com/otuschhoff/kintai/approval"
+	"github.com/otuschhoff/kintai/attendance"
+	"github.com/otuschhoff/kintai/audit"
+	"github.com/otuschhoff/kintai/auth"
+	"github.com/otuschhoff/kintai/config"
+	"github.com/otuschhoff/kintai/db"
+	"github.com/otuschhoff/kintai/domain"
+	"github.com/otuschhoff/kintai/hradmin"
+	"github.com/otuschhoff/kintai/leave"
+	"github.com/otuschhoff/kintai/reports"
+	"github.com/otuschhoff/kintai/store"
+)
+
+const (
+	cspHeaderValue = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'"
+	hstsValue      = "max-age=31536000; includeSubDomains"
+	jsonKeyStatus  = "status"
+)
+
+// Dependencies bundles all services wired into [Server].
+type Dependencies struct {
+	Config     config.Config
+	Logger     *slog.Logger
+	Auditor    *audit.Logger
+	DB         *db.Handle
+	Store      *store.Store
+	Sessions   *auth.SessionStore
+	SPNEGO     *auth.SPNEGOHandler
+	Attendance *attendance.Service
+	Leave      *leave.Service
+	Approval   *approval.Service
+	HRAdmin    *hradmin.Service
+	PDF        *reports.PDFRenderer
+}
+
+// Server serves kintai's REST API, SSE stream, and embedded SPA.
+// It implements [migrate.DrainController] for zero-loss storage cutover.
+type Server struct {
+	deps     Dependencies
+	sse      *SSEHub
+	handler  http.Handler
+	readOnly atomic.Bool
+}
+
+// NewServer constructs a fully wired [Server].
+func NewServer(deps Dependencies) (*Server, error) {
+	if deps.Sessions == nil {
+		return nil, errors.New("web: session store is required")
+	}
+	if deps.Logger == nil {
+		deps.Logger = slog.New(slog.DiscardHandler)
+	}
+	if deps.Config.Server.MaxBodyBytes <= 0 {
+		deps.Config.Server.MaxBodyBytes = config.DefaultMaxBodyBytes
+	}
+	s := &Server{
+		deps: deps,
+		sse:  NewSSEHub(),
+	}
+	mux := http.NewServeMux()
+	s.registerRoutes(mux)
+	s.handler = s.withMiddleware(mux)
+	return s, nil
+}
+
+// Handler returns the root [http.Handler] with security headers, panic recovery, and drain gating.
+func (s *Server) Handler() http.Handler {
+	return s.handler
+}
+
+// SSE returns the server's bounded [SSEHub].
+func (s *Server) SSE() *SSEHub {
+	return s.sse
+}
+
+// EnterReadOnly activates read-only drain mode, rejecting mutating API requests with HTTP 503.
+func (s *Server) EnterReadOnly() {
+	s.readOnly.Store(true)
+}
+
+// ExitReadOnly restores normal read-write API operation.
+func (s *Server) ExitReadOnly() {
+	s.readOnly.Store(false)
+}
+
+// IsReadOnly reports whether the server is currently in read-only drain mode.
+func (s *Server) IsReadOnly() bool {
+	return s.readOnly.Load()
+}
+
+// Close releases server-owned resources such as active SSE streams.
+func (s *Server) Close() {
+	s.sse.Close()
+}
+
+func (s *Server) registerRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("GET /healthz", s.handleHealthz)
+	if s.deps.SPNEGO != nil {
+		mux.HandleFunc("GET /auth/spnego", s.deps.SPNEGO.HandleNegotiate)
+	}
+	mux.Handle("GET /api/v1/me", s.guard(auth.RoleEmployee, http.HandlerFunc(s.handleMe)))
+	mux.Handle("POST /auth/logout", s.guard(auth.RoleEmployee, http.HandlerFunc(s.handleLogout)))
+	mux.Handle("GET /api/v1/events", s.guard(auth.RoleEmployee, http.HandlerFunc(s.handleSSE)))
+
+	s.registerAttendanceRoutes(mux)
+	s.registerRequestRoutes(mux)
+	s.registerLeaveRoutes(mux)
+	s.registerHRAdminRoutes(mux)
+	s.registerReportRoutes(mux)
+	s.registerMigrateRoutes(mux)
+
+	mux.Handle("/", spaHandler())
+}
+
+func (s *Server) guard(minRole auth.Role, next http.Handler) http.Handler {
+	return auth.Guard(s.deps.Sessions, minRole, s.deps.Config.Auth.SPNEGO.Enabled, next)
+}
+
+func (s *Server) withMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			if rec := recover(); rec != nil {
+				s.deps.Logger.ErrorContext(
+					r.Context(),
+					"http handler panic recovered",
+					"method", r.Method,
+					"path", r.URL.Path,
+					"panic", rec,
+					"stack", string(debug.Stack()),
+				)
+				writeJSONError(w, http.StatusInternalServerError, "internal server error")
+			}
+		}()
+
+		w.Header().Set("Content-Security-Policy", cspHeaderValue)
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		if !s.deps.Config.Server.AllowInsecureHTTP {
+			w.Header().Set("Strict-Transport-Security", hstsValue)
+		}
+
+		if s.readOnly.Load() && isMutating(r.Method) && r.URL.Path != "/auth/logout" {
+			writeDomainError(w, domain.ErrReadOnlyMode)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
+	if s.deps.DB != nil {
+		st := db.Ping(r.Context(), s.deps.DB)
+		if !st.Healthy {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+				jsonKeyStatus: "unhealthy",
+				"db":          st,
+			})
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		jsonKeyStatus: "ok",
+		"read_only":   s.readOnly.Load(),
+	})
+}
+
+func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
+	sess, err := s.deps.Sessions.FromRequest(r)
+	if err != nil {
+		writeJSONError(w, http.StatusUnauthorized, auth.ErrUnauthenticated.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"identity":   sess.Identity,
+		"csrf_token": sess.CSRFToken,
+		"role_name":  sess.Identity.Role.String(),
+		"read_only":  s.readOnly.Load(),
+	})
+}
+
+func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
+	if sess, err := s.deps.Sessions.FromRequest(r); err == nil {
+		s.deps.Sessions.Delete(sess.ID)
+	}
+	s.deps.Sessions.ClearCookie(w)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) decodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
+	r.Body = http.MaxBytesReader(w, r.Body, s.deps.Config.Server.MaxBodyBytes)
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return fmt.Errorf("%w: invalid json body: %w", domain.ErrValidation, err)
+	}
+	return nil
+}
+
+func actorFromRequest(r *http.Request) auth.Identity {
+	id, _ := auth.FromContext(r.Context())
+	return id
+}
+
+func isMutating(method string) bool {
+	switch method {
+	case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+		return true
+	default:
+		return false
+	}
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	data, err := json.Marshal(payload)
+	if err != nil {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"error":"failed to encode response"}`))
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_, _ = w.Write(data)
+}
+
+func writeJSONError(w http.ResponseWriter, status int, message string) {
+	writeJSON(w, status, map[string]string{"error": message})
+}
+
+func writeDomainError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, domain.ErrNotFound):
+		writeJSONError(w, http.StatusNotFound, err.Error())
+	case errors.Is(err, domain.ErrConflict):
+		writeJSONError(w, http.StatusConflict, err.Error())
+	case errors.Is(err, domain.ErrForbidden), errors.Is(err, auth.ErrForbidden):
+		writeJSONError(w, http.StatusForbidden, err.Error())
+	case errors.Is(err, domain.ErrUnauthorized), errors.Is(err, auth.ErrUnauthenticated):
+		writeJSONError(w, http.StatusUnauthorized, err.Error())
+	case errors.Is(err, domain.ErrReadOnlyMode):
+		writeJSONError(w, http.StatusServiceUnavailable, err.Error())
+	case errors.Is(err, domain.ErrValidation),
+		errors.Is(err, domain.ErrInvalidUnit),
+		errors.Is(err, domain.ErrInvalidStateTransition),
+		errors.Is(err, reports.ErrUnknownReport),
+		errors.Is(err, reports.ErrUnsupportedExportFormat):
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+	default:
+		writeJSONError(w, http.StatusInternalServerError, "internal server error")
+	}
+}

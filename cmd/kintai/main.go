@@ -18,9 +18,20 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/otuschhoff/kintai/approval"
+	"github.com/otuschhoff/kintai/attendance"
+	"github.com/otuschhoff/kintai/audit"
+	"github.com/otuschhoff/kintai/auth"
 	"github.com/otuschhoff/kintai/config"
 	"github.com/otuschhoff/kintai/db"
+	"github.com/otuschhoff/kintai/hradmin"
+	"github.com/otuschhoff/kintai/leave"
 	"github.com/otuschhoff/kintai/migrate"
+	"github.com/otuschhoff/kintai/notify"
+	"github.com/otuschhoff/kintai/reports"
+	"github.com/otuschhoff/kintai/sekibridge"
+	"github.com/otuschhoff/kintai/store"
+	"github.com/otuschhoff/kintai/web"
 )
 
 var version = "0.1.0-dev"
@@ -101,7 +112,7 @@ func newRootCommand(logger *slog.Logger, stdout io.Writer) *cobra.Command {
 		newVersionCommand(stdout),
 		newVerifyConfigCommand(logger, &cfgPath),
 		newVerifyDBCommand(logger, &cfgPath),
-		newServeCommand(&cfgPath),
+		newServeCommand(logger, &cfgPath),
 		newHealthcheckCommand(logger),
 		newMigrateCommand(logger, &cfgPath),
 	)
@@ -204,18 +215,136 @@ func probeMSSQL(ctx context.Context, logger *slog.Logger, cfg config.MSSQLConfig
 	return nil
 }
 
-func newServeCommand(cfgPath *string) *cobra.Command {
+func newServeCommand(logger *slog.Logger, cfgPath *string) *cobra.Command {
 	return &cobra.Command{
 		Use:   "serve",
 		Short: "Run the kintai HTTPS web application server",
 		Args:  cobra.NoArgs,
-		RunE: func(_ *cobra.Command, _ []string) error {
-			if _, err := config.Load(*cfgPath); err != nil {
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			cfg, err := config.Load(*cfgPath)
+			if err != nil {
 				return fmt.Errorf("load config: %w", err)
 			}
-			return fmt.Errorf("serve: %w", errNotImplemented)
+			return serveApp(cmd.Context(), logger, cfg)
 		},
 	}
+}
+
+func serveApp(ctx context.Context, logger *slog.Logger, cfg config.Config) error {
+	handle, err := openPrimaryDB(ctx, cfg)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = handle.Close() }()
+
+	st, err := store.New(handle)
+	if err != nil {
+		return fmt.Errorf("init store: %w", err)
+	}
+	sekiCli, err := sekibridge.NewClient(cfg.SekiBridge.Enabled, cfg.SekiBridge.URL, cfg.SekiBridge.Timeout, nil)
+	if err != nil {
+		return fmt.Errorf("init seki bridge: %w", err)
+	}
+	notifier, err := initNotifier(cfg.Notify, st)
+	if err != nil {
+		return err
+	}
+
+	auditor := audit.New(os.Stderr)
+	sessions := auth.NewSessionStore(
+		cfg.Auth.SessionIdleTTL, cfg.Auth.SessionAbsTTL,
+		cfg.Auth.MaxSessions, cfg.Server.AllowInsecureHTTP, nil,
+	)
+	leaveSvc := leave.NewService(st, nil)
+	attSvc := attendance.NewService(st, leaveSvc, auditor, nil)
+	appSvc := approval.NewService(st, leaveSvc, notifier, auditor, nil)
+	hrSvc := hradmin.NewService(st, leaveSvc, sekiCli, auditor, nil)
+
+	webSrv, err := web.NewServer(web.Dependencies{
+		Config:     cfg,
+		Logger:     logger,
+		Auditor:    auditor,
+		DB:         handle,
+		Store:      st,
+		Sessions:   sessions,
+		Attendance: attSvc,
+		Leave:      leaveSvc,
+		Approval:   appSvc,
+		HRAdmin:    hrSvc,
+		PDF:        reports.NewPDFRenderer("", nil),
+	})
+	if err != nil {
+		return fmt.Errorf("init web server: %w", err)
+	}
+	defer webSrv.Close()
+
+	httpSrv := &http.Server{
+		Addr:              cfg.Server.ListenAddr,
+		Handler:           webSrv.Handler(),
+		ReadTimeout:       cfg.Server.ReadTimeout,
+		ReadHeaderTimeout: cfg.Server.ReadTimeout,
+		WriteTimeout:      cfg.Server.WriteTimeout,
+		IdleTimeout:       cfg.Server.IdleTimeout,
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		logger.InfoContext(ctx, "kintai server listening", "addr", cfg.Server.ListenAddr, "tls", !cfg.Server.AllowInsecureHTTP)
+		if cfg.Server.AllowInsecureHTTP {
+			errCh <- httpSrv.ListenAndServe()
+		} else {
+			errCh <- httpSrv.ListenAndServeTLS(cfg.Server.TLSCertFile, cfg.Server.TLSKeyFile)
+		}
+	}()
+
+	select {
+	case <-ctx.Done():
+		shutCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cfg.Server.ShutdownTimeout)
+		defer cancel()
+		if err := httpSrv.Shutdown(shutCtx); err != nil {
+			return fmt.Errorf("graceful shutdown: %w", err)
+		}
+		return nil
+	case srvErr := <-errCh:
+		if errors.Is(srvErr, http.ErrServerClosed) {
+			return nil
+		}
+		return fmt.Errorf("http server exited: %w", srvErr)
+	}
+}
+
+func openPrimaryDB(ctx context.Context, cfg config.Config) (*db.Handle, error) {
+	if cfg.Storage.Mode == config.StorageModeSQLite {
+		h, err := db.OpenSQLite(ctx, cfg.Storage.SQLite)
+		if err != nil {
+			return nil, fmt.Errorf("open sqlite: %w", err)
+		}
+		return h, nil
+	}
+	h, err := db.OpenMSSQL(ctx, cfg.Storage.MSSQL, cfg.Server.DevMode)
+	if err != nil {
+		return nil, fmt.Errorf("open mssql: %w", err)
+	}
+	return h, nil
+}
+
+func initNotifier(cfg config.NotifyConfig, st *store.Store) (*notify.Notifier, error) {
+	if cfg.Mode == config.NotifyModeZTMail {
+		cli, err := notify.NewZTMailClient(cfg)
+		if err != nil {
+			return nil, fmt.Errorf("init ztmail: %w", err)
+		}
+		n, err := notify.New(cfg.Mode, cfg.From, nil, cli)
+		if err != nil {
+			return nil, fmt.Errorf("init ztmail notifier: %w", err)
+		}
+		return n, nil
+	}
+	n, err := notify.New(cfg.Mode, cfg.From, st, nil)
+	if err != nil {
+		return nil, fmt.Errorf("init notifier: %w", err)
+	}
+	return n, nil
 }
 
 func newHealthcheckCommand(logger *slog.Logger) *cobra.Command {
