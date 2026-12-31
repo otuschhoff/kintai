@@ -423,9 +423,44 @@ func newMigrateCommand(logger *slog.Logger, cfgPath *string) *cobra.Command {
 		newMigrateStepCommand(logger, cfgPath, "sync", "Run resumable bulk copy and incremental delta synchronization"),
 		newMigrateStepCommand(logger, cfgPath, "verify", "Verify row counts and streaming SHA-256 checksums across all tables"),
 		newMigrateStepCommand(logger, cfgPath, "cutover", "Drain traffic, run final sync/verify, backup, and switch to sqlite mode"),
+		newMigrateOptimizeCommand(logger),
 		backupCmd,
 	)
 	return migrateCmd
+}
+
+func newMigrateOptimizeCommand(logger *slog.Logger) *cobra.Command {
+	var legacyPath, outPath string
+	cmd := &cobra.Command{
+		Use:   "optimize",
+		Short: "Transform a Tier-1 legacy-mirror SQLite DB into a Tier-2 optimized native kintai SQLite DB",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if strings.TrimSpace(legacyPath) == "" || strings.TrimSpace(outPath) == "" {
+				return fmt.Errorf("%w: --legacy and --out are required", config.ErrInvalidConfig)
+			}
+			src, err := db.OpenSQLite(cmd.Context(), config.SQLiteConfig{Path: legacyPath})
+			if err != nil {
+				return fmt.Errorf("open legacy sqlite: %w", err)
+			}
+			defer func() { _ = src.Close() }()
+			dst, err := db.OpenSQLite(cmd.Context(), config.SQLiteConfig{Path: outPath})
+			if err != nil {
+				return fmt.Errorf("open native sqlite: %w", err)
+			}
+			defer func() { _ = dst.Close() }()
+			sum, err := migrate.TransformLegacyToNative(cmd.Context(), src, dst)
+			if err != nil {
+				return fmt.Errorf("optimize sqlite: %w", err)
+			}
+			logger.InfoContext(cmd.Context(), "native sqlite optimization complete",
+				"legacy_rows", sum.TotalLegacy, "native_rows", sum.TotalNative, "pruned_rows", sum.TotalPruned)
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&legacyPath, "legacy", "", "Path to Tier-1 legacy-mirror SQLite database")
+	cmd.Flags().StringVar(&outPath, "out", "", "Destination path for Tier-2 native optimized kintai SQLite database")
+	return cmd
 }
 
 func newMigrateStepCommand(logger *slog.Logger, cfgPath *string, step, short string) *cobra.Command {

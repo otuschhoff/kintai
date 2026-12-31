@@ -146,6 +146,7 @@ type MSSQLConfig struct {
 	Encrypt                bool          `yaml:"encrypt"`
 	TrustServerCertificate bool          `yaml:"trust_server_certificate"`
 	UseSSPI                bool          `yaml:"use_sspi"`
+	UseCCache              bool          `yaml:"use_ccache"`
 	KeytabPath             string        `yaml:"keytab_path"`
 	Principal              string        `yaml:"principal"`
 	Realm                  string        `yaml:"realm"`
@@ -472,8 +473,8 @@ func validateMSSQL(m MSSQLConfig, devMode bool) error {
 	if m.TrustServerCertificate && !devMode {
 		return fmt.Errorf("%w: storage.mssql.trust_server_certificate is forbidden outside dev_mode", ErrInsecureConfig)
 	}
-	if !m.UseSSPI && (strings.TrimSpace(m.KeytabPath) == "" || strings.TrimSpace(m.Principal) == "" || strings.TrimSpace(m.Realm) == "") {
-		return fmt.Errorf("%w: storage.mssql requires use_sspi=true or keytab_path+principal+realm", ErrInsecureConfig)
+	if !m.UseSSPI && !m.UseCCache && (strings.TrimSpace(m.KeytabPath) == "" || strings.TrimSpace(m.Principal) == "" || strings.TrimSpace(m.Realm) == "") {
+		return fmt.Errorf("%w: storage.mssql requires use_sspi=true, use_ccache=true, or keytab_path+principal+realm", ErrInsecureConfig)
 	}
 	if m.MaxIdleConns > m.MaxOpenConns {
 		return fmt.Errorf("%w: storage.mssql.max_idle_conns must not exceed max_open_conns", ErrInvalidConfig)

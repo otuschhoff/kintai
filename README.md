@@ -7,6 +7,7 @@
 Clean-room, single-binary Go (`CGO_ENABLED=0`) + embedded Svelte 5 web application for employee, manager, and HR time-attendance & leave management.
 
 - **Design Specification:** [docs/design-spec.md](./docs/design-spec.md)
+- **Two-Tier SQLite Strategy:** [docs/sqlite-strategy.md](./docs/sqlite-strategy.md)
 - **Schema Modernization Notes:** [docs/improvements.md](./docs/improvements.md)
 - **Brand Logo:** [docs/logo.svg](./docs/logo.svg)
 
@@ -32,6 +33,7 @@ kintai verify-config --config config.yaml
 kintai verify-db --config config.yaml
 kintai serve --config config.yaml
 kintai migrate init|sync|verify|cutover|backup --config config.yaml
+kintai migrate optimize --legacy kintai-legacy.db --out kintai-native.db
 kintai healthcheck --url https://127.0.0.1:8443/healthz
 kintai version
 ```

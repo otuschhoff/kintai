@@ -9,6 +9,7 @@ import (
 	"database/sql"
 	"fmt"
 	"strings"
+	"unicode"
 
 	"github.com/otuschhoff/kintai/db"
 )
@@ -78,17 +79,15 @@ func (t TableMeta) RowVersionColumn() string {
 	return ""
 }
 
-// ValidateIdent ensures name is a safe, non-empty SQL identifier (letters, digits, '_', '-', '$').
+// ValidateIdent ensures name is a safe, non-empty SQL identifier (Unicode letters, digits, '_', '-', '$').
 func ValidateIdent(name string) error {
 	if name == "" || len(name) > maxIdentLength {
 		return fmt.Errorf("%w: %q", ErrInvalidIdent, name)
 	}
-	for i := range len(name) {
-		ch := name[i]
-		ok := (ch >= 'a' && ch <= 'z') ||
-			(ch >= 'A' && ch <= 'Z') ||
-			(ch >= '0' && ch <= '9') ||
-			ch == '_' || ch == '-' || ch == '$'
+	for _, r := range name {
+		ok := unicode.IsLetter(r) ||
+			unicode.IsDigit(r) ||
+			r == '_' || r == '-' || r == '$'
 		if !ok {
 			return fmt.Errorf("%w: %q", ErrInvalidIdent, name)
 		}

@@ -89,6 +89,16 @@ func applyMSSQLAuthParams(q url.Values, cfg config.MSSQLConfig) (*url.Userinfo, 
 		q.Set(mssqlParamAuth, mssqlAuthWinSSPI)
 		return nil, nil //nolint:nilnil // SSPI uses ambient Windows identity without a URL userinfo component.
 	}
+	if cfg.UseCCache {
+		q.Set(mssqlParamAuth, mssqlAuthKrb5)
+		if realm := strings.TrimSpace(cfg.Realm); realm != "" {
+			q.Set(mssqlParamKrb5Realm, realm)
+		}
+		if krbConf := strings.TrimSpace(cfg.Krb5ConfPath); krbConf != "" {
+			q.Set(mssqlParamKrb5Conf, krbConf)
+		}
+		return nil, nil //nolint:nilnil // Ambient Kerberos ccache (KRB5CCNAME) supplies the principal.
+	}
 	if strings.TrimSpace(cfg.KeytabPath) == "" || strings.TrimSpace(cfg.Principal) == "" {
 		return nil, fmt.Errorf("%w: mssql keytab_path and principal are required", config.ErrInvalidConfig)
 	}
