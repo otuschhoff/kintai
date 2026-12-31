@@ -1,0 +1,12 @@
+bin/
+*.db
+*.db-wal
+*.db-shm
+*.keytab
+*.pem
+*.key
+*.crt
+config.local.yaml
+web/frontend/node_modules/
+web/frontend/dist/*
+!web/frontend/dist/.gitkeep
