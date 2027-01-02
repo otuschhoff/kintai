@@ -71,8 +71,8 @@ github.com/ncruces/go-strftime v1.3.0 h1:rE3FcPXcSVCUN+hXlzgzjwNcenf8oNrHoZzuGoh
 github.com/ncruces/go-strftime v1.3.0/go.mod h1:yVaq7iwCN09vHRrKBrrflXT0M9tTMG2KmZ9Fj7xeG/g=
 github.com/otuschhoff/adbind/ad v0.65.34 h1:XMAnb/naEfuRMzzmfKl8E1d86swytTc2j88yDP73U6s=
 github.com/otuschhoff/adbind/ad v0.65.34/go.mod h1:SGsWgl0OMK6fzlXNEW7D6EB3TtjpQ0HY5dN1/vX67HQ=
-github.com/otuschhoff/adkit v0.10.1 h1:LWOYrrjComnhX6+596KGgiNNGKWlL/LPo+jrQLOzk7o=
-github.com/otuschhoff/adkit v0.10.1/go.mod h1:UsGfVHzZEG+edpWRrdwBIq7z2bgQY2VhWukU4zGYjW4=
+github.com/otuschhoff/adkit v0.10.2 h1:sO6iEehDCuhD0crun2Y5qXheJGdCxL7JU4fpqHhD9r0=
+github.com/otuschhoff/adkit v0.10.2/go.mod h1:UsGfVHzZEG+edpWRrdwBIq7z2bgQY2VhWukU4zGYjW4=
 github.com/otuschhoff/csspdf v0.4.1 h1:dVjh33nhgoLKOWUmyzaXnyMSigZntt25eQUll7vqYjk=
 github.com/otuschhoff/csspdf v0.4.1/go.mod h1:YB0kQ4RN+1iqc/QyYzR2BdU4pB3lVG6Rk24ntxbYcNE=
 github.com/otuschhoff/gofpdf v0.0.0-20260909105358-90766bef84b1 h1:MVOmGzCPsJVOJXf1LxGWJwwUBZO5/kMlPI35tDwi1qk=
