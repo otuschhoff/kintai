@@ -198,3 +198,90 @@ func TestLoadFromFile(t *testing.T) {
 		t.Fatalf("notify mode = %q, want queue_db", cfg.Notify.Mode)
 	}
 }
+
+func TestConfigKeytabRotationInheritanceAndValidation(t *testing.T) {
+	t.Parallel()
+
+	const validRotYAML = `
+server:
+  listen_addr: "127.0.0.1:8443"
+  allow_insecure_http: true
+storage:
+  mode: "mssql"
+  mssql:
+    host: "sql.corp.example.com"
+    port: 1433
+    database: "TimeTracking"
+    encrypt: true
+    keytab_path: "/etc/kintai/kintai.keytab"
+    principal: "svc_kintai"
+    realm: "CORP.EXAMPLE.COM"
+auth:
+  spnego:
+    enabled: true
+    domain: "corp.example.com"
+    keytab_path: "/etc/kintai/kintai.keytab"
+    service_principal: "HTTP/kintai.corp.example.com"
+    admin_groups: ["CN=Admins,DC=corp,DC=example,DC=com"]
+  keytab_rotation:
+    enabled: true
+    interval: 720h
+    retain_previous_kvnos: 1
+`
+	cfg, err := config.Parse([]byte(validRotYAML))
+	if err != nil {
+		t.Fatalf("Parse valid keytab_rotation: %v", err)
+	}
+	eff := cfg.EffectiveKeytabRotation()
+	if !eff.Enabled || eff.Domain != "corp.example.com" || eff.KeytabPath != "/etc/kintai/kintai.keytab" ||
+		eff.Principal != "svc_kintai" || len(eff.AdditionalSPNs) != 1 || eff.AdditionalSPNs[0] != "HTTP/kintai.corp.example.com" {
+		t.Fatalf("unexpected inherited EffectiveKeytabRotation: %+v", eff)
+	}
+
+	const conflictingYAML = `
+server:
+  listen_addr: "127.0.0.1:8443"
+  allow_insecure_http: true
+storage:
+  mode: "sqlite"
+  sqlite:
+    path: "/tmp/kintai.db"
+auth:
+  spnego:
+    enabled: true
+    domain: "corp.example.com"
+    keytab_path: "/etc/kintai/kintai.keytab"
+    service_principal: "HTTP/kintai.corp.example.com"
+    admin_groups: ["CN=Admins,DC=corp,DC=example,DC=com"]
+  keytab_rotation:
+    enabled: true
+    retain_previous_kvnos: 2
+    drop_previous_kvnos: true
+`
+	if _, err := config.Parse([]byte(conflictingYAML)); !errors.Is(err, config.ErrInvalidConfig) {
+		t.Fatalf("conflicting drop/retain err = %v, want ErrInvalidConfig", err)
+	}
+
+	const shortLenYAML = ` //nolint:gosec // G101: YAML field name password_length in unit test fixture, not a credential
+server:
+  listen_addr: "127.0.0.1:8443"
+  allow_insecure_http: true
+storage:
+  mode: "sqlite"
+  sqlite:
+    path: "/tmp/kintai.db"
+auth:
+  spnego:
+    enabled: true
+    domain: "corp.example.com"
+    keytab_path: "/etc/kintai/kintai.keytab"
+    service_principal: "HTTP/kintai.corp.example.com"
+    admin_groups: ["CN=Admins,DC=corp,DC=example,DC=com"]
+  keytab_rotation:
+    enabled: true
+    password_length: 8
+`
+	if _, err := config.Parse([]byte(shortLenYAML)); !errors.Is(err, config.ErrInvalidConfig) {
+		t.Fatalf("short password_length err = %v, want ErrInvalidConfig", err)
+	}
+}

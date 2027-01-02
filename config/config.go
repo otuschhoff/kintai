@@ -81,18 +81,20 @@ const (
 	DefaultLogFormat         = "json"
 	DefaultTimezone          = "Europe/Berlin"
 
-	minTCPPort         = 1
-	maxTCPPort         = 65535
-	maxConfigFileBytes = 1 << 20 // 1 MiB YAML config size cap
-	schemeHTTP         = "http"
-	schemeHTTPS        = "https"
-	schemeUnix         = "unix"
-	schemeNPipe        = "npipe"
-	ztAuthGSSAPI       = "gssapi"
-	ztAuthMTLS         = "mtls"
-	ztAuthMTLSExt      = "mtls-external"
-	tlsModeRequired    = "required"
-	tlsModeImplicit    = "implicit"
+	minTCPPort            = 1
+	maxTCPPort            = 65535
+	maxConfigFileBytes    = 1 << 20 // 1 MiB YAML config size cap
+	minRotatedPasswordLen = 12
+	maxRotatedPasswordLen = 128
+	schemeHTTP            = "http"
+	schemeHTTPS           = "https"
+	schemeUnix            = "unix"
+	schemeNPipe           = "npipe"
+	ztAuthGSSAPI          = "gssapi"
+	ztAuthMTLS            = "mtls"
+	ztAuthMTLSExt         = "mtls-external"
+	tlsModeRequired       = "required"
+	tlsModeImplicit       = "implicit"
 )
 
 // Config is the root kintai configuration structure.
@@ -167,11 +169,28 @@ type SQLiteConfig struct {
 
 // AuthConfig configures user/admin authentication (Entra ID OIDC and/or Kerberos SPNEGO only).
 type AuthConfig struct {
-	OIDC           OIDCConfig    `yaml:"oidc"`
-	SPNEGO         SPNEGOConfig  `yaml:"spnego"`
-	SessionIdleTTL time.Duration `yaml:"session_idle_ttl"`
-	SessionAbsTTL  time.Duration `yaml:"session_abs_ttl"`
-	MaxSessions    int           `yaml:"max_sessions"`
+	OIDC           OIDCConfig           `yaml:"oidc"`
+	SPNEGO         SPNEGOConfig         `yaml:"spnego"`
+	KeytabRotation KeytabRotationConfig `yaml:"keytab_rotation"`
+	SessionIdleTTL time.Duration        `yaml:"session_idle_ttl"`
+	SessionAbsTTL  time.Duration        `yaml:"session_abs_ttl"`
+	MaxSessions    int                  `yaml:"max_sessions"`
+}
+
+// KeytabRotationConfig configures automatic and on-demand RFC 3244 (kpasswd)
+// password and keytab rotation via adkit for the service principal(s) in the
+// service keytab. When enabled, the keytab's parent directory must be writable
+// by the kintai service user for atomic rename and <keytab>.lock locking.
+type KeytabRotationConfig struct {
+	Enabled             bool          `yaml:"enabled"`
+	Domain              string        `yaml:"domain"`
+	KeytabPath          string        `yaml:"keytab_path"`
+	Principal           string        `yaml:"principal"`
+	Interval            time.Duration `yaml:"interval"`
+	PasswordLength      int           `yaml:"password_length"`
+	RetainPreviousKVNOs int           `yaml:"retain_previous_kvnos"`
+	DropPreviousKVNOs   bool          `yaml:"drop_previous_kvnos"`
+	AdditionalSPNs      []string      `yaml:"additional_spns"`
 }
 
 // OIDCConfig configures Microsoft Entra ID OIDC (Authorization Code + PKCE).
@@ -380,6 +399,9 @@ func (c Config) Validate() error {
 	if err := validateAuth(c.Auth, c.Server.AllowInsecureHTTP); err != nil {
 		return err
 	}
+	if err := c.validateKeytabRotation(); err != nil {
+		return err
+	}
 	if err := validateNotify(c.Notify); err != nil {
 		return err
 	}
@@ -505,6 +527,87 @@ func validateAuth(a AuthConfig, allowHTTP bool) error {
 		if err := validateSPNEGO(a.SPNEGO); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// EffectiveKeytabRotation resolves keytab rotation settings by inheriting
+// omitted domain, keytab_path, principal, and shared SPNEGO service_principal
+// from auth.spnego and storage.mssql.
+func (c Config) EffectiveKeytabRotation() KeytabRotationConfig {
+	kr := c.Auth.KeytabRotation
+	kr.KeytabPath = strings.TrimSpace(kr.KeytabPath)
+	if kr.KeytabPath == "" {
+		kr.KeytabPath = strings.TrimSpace(c.Auth.SPNEGO.KeytabPath)
+	}
+	if kr.KeytabPath == "" {
+		kr.KeytabPath = strings.TrimSpace(c.Storage.MSSQL.KeytabPath)
+	}
+
+	kr.Domain = strings.TrimSpace(kr.Domain)
+	if kr.Domain == "" {
+		kr.Domain = strings.TrimSpace(c.Auth.SPNEGO.Domain)
+	}
+	if kr.Domain == "" {
+		kr.Domain = strings.TrimSpace(c.Storage.MSSQL.Realm)
+	}
+
+	kr.Principal = strings.TrimSpace(kr.Principal)
+	if kr.Principal == "" {
+		kr.Principal = strings.TrimSpace(c.Storage.MSSQL.Principal)
+	}
+
+	seen := make(map[string]struct{}, len(kr.AdditionalSPNs)+1)
+	if kr.Principal != "" {
+		seen[strings.ToLower(kr.Principal)] = struct{}{}
+	}
+	spns := make([]string, 0, len(kr.AdditionalSPNs)+1)
+	addSPN := func(raw string) {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			return
+		}
+		key := strings.ToLower(s)
+		if _, dup := seen[key]; dup {
+			return
+		}
+		seen[key] = struct{}{}
+		spns = append(spns, s)
+	}
+	for _, s := range kr.AdditionalSPNs {
+		addSPN(s)
+	}
+	if c.Auth.SPNEGO.Enabled &&
+		strings.TrimSpace(c.Auth.SPNEGO.KeytabPath) != "" &&
+		strings.TrimSpace(c.Auth.SPNEGO.KeytabPath) == kr.KeytabPath {
+		addSPN(c.Auth.SPNEGO.ServicePrincipal)
+	}
+	kr.AdditionalSPNs = spns
+	return kr
+}
+
+func (c Config) validateKeytabRotation() error {
+	kr := c.EffectiveKeytabRotation()
+	if kr.Interval < 0 || kr.PasswordLength < 0 || kr.RetainPreviousKVNOs < 0 {
+		return fmt.Errorf("%w: auth.keytab_rotation interval, password_length, and retain_previous_kvnos must be non-negative", ErrInvalidConfig)
+	}
+	if kr.DropPreviousKVNOs && kr.RetainPreviousKVNOs > 0 {
+		return fmt.Errorf("%w: auth.keytab_rotation cannot combine drop_previous_kvnos with retain_previous_kvnos > 0", ErrInvalidConfig)
+	}
+	if kr.PasswordLength != 0 && (kr.PasswordLength < minRotatedPasswordLen || kr.PasswordLength > maxRotatedPasswordLen) {
+		return fmt.Errorf(
+			"%w: auth.keytab_rotation.password_length must be between %d and %d",
+			ErrInvalidConfig, minRotatedPasswordLen, maxRotatedPasswordLen,
+		)
+	}
+	if !kr.Enabled {
+		return nil
+	}
+	if kr.KeytabPath == "" || strings.ContainsRune(kr.KeytabPath, '\x00') {
+		return fmt.Errorf("%w: auth.keytab_rotation requires a valid keytab_path", ErrInvalidConfig)
+	}
+	if kr.Domain == "" {
+		return fmt.Errorf("%w: auth.keytab_rotation requires domain (or auth.spnego.domain / storage.mssql.realm)", ErrInvalidConfig)
 	}
 	return nil
 }

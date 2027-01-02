@@ -305,7 +305,8 @@ type AdkitAcceptor struct {
 	inner *adkrb.Acceptor
 }
 
-// NewAdkitAcceptor creates a Kerberos ticket verifier backed by github.com/otuschhoff/adkit/kerberos.
+// NewAdkitAcceptor creates a Kerberos ticket verifier backed by github.com/otuschhoff/adkit/kerberos
+// with automatic keytab hot-reloading enabled so rotated keytabs take effect without restarting kintai.
 func NewAdkitAcceptor(keytabPath, servicePrincipal string) (*AdkitAcceptor, error) {
 	if strings.TrimSpace(keytabPath) == "" || strings.TrimSpace(servicePrincipal) == "" {
 		return nil, errors.New("spnego: keytab_path and service_principal are required")
@@ -313,11 +314,24 @@ func NewAdkitAcceptor(keytabPath, servicePrincipal string) (*AdkitAcceptor, erro
 	acc, err := adkrb.NewAcceptor(adkrb.AcceptorOptions{
 		Keytab:           strings.TrimSpace(keytabPath),
 		ServicePrincipal: strings.TrimSpace(servicePrincipal),
+		AutoReload:       true,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("create adkit kerberos acceptor: %w", err)
 	}
 	return &AdkitAcceptor{inner: acc}, nil
+}
+
+// Reload immediately refreshes the in-memory SPNEGO service keytab from disk
+// (preserving the previous valid keytab if reload fails).
+func (a *AdkitAcceptor) Reload() error {
+	if a == nil || a.inner == nil {
+		return nil
+	}
+	if err := a.inner.Reload(); err != nil {
+		return fmt.Errorf("reload SPNEGO service keytab: %w", err)
+	}
+	return nil
 }
 
 // VerifyNegotiate decrypts and validates a Kerberos AP-REQ token via adkit.

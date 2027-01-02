@@ -34,6 +34,7 @@ kintai verify-db --config config.yaml
 kintai serve --config config.yaml
 kintai migrate init|sync|verify|cutover|backup --config config.yaml
 kintai migrate optimize --legacy kintai-legacy.db --out kintai-native.db
+kintai keytab status|rotate [--force] --config config.yaml
 kintai healthcheck --url https://127.0.0.1:8443/healthz
 kintai version
 ```

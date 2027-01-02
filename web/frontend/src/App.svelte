@@ -30,6 +30,7 @@
   let authProviders = $state<{ spnego: boolean; oidc: boolean }>({ spnego: false, oidc: false });
   let authChecked = $state(false);
   let savingReadOnly = $state(false);
+  let rotatingKeytab = $state(false);
   let impQuery = $state('');
   let impResults = $state<EmployeeSummary[]>([]);
   let impBusy = $state(false);
@@ -49,6 +50,7 @@
   const isReadOnly = $derived(settings?.read_only ?? me?.read_only ?? true);
   const roleName = $derived(me?.role_name ?? 'employee');
   const isRealAdmin = $derived(Boolean(me?.is_admin) || roleName === 'admin');
+  const keytabRotation = $derived(settings?.keytab_rotation ?? null);
 
   async function searchImpersonationTargets(): Promise<void> {
     if (!isRealAdmin) return;
@@ -154,6 +156,25 @@
       errorBanner = e instanceof Error ? e.message : 'Failed to update read-only mode';
     } finally {
       savingReadOnly = false;
+    }
+  }
+
+  async function handleRotateKeytab(): Promise<void> {
+    if (roleName !== 'admin' || rotatingKeytab || !settings?.keytab_rotation?.enabled) return;
+    rotatingKeytab = true;
+    errorBanner = '';
+    statusBanner = '';
+    try {
+      const resp = await api.rotateKeytab();
+      if (resp.keytab_rotation && settings) {
+        settings = { ...settings, keytab_rotation: resp.keytab_rotation };
+      }
+      const suffix = resp.reload_warning ? ` (Warning: ${resp.reload_warning})` : '';
+      statusBanner = `Rotated Kerberos keytab for ${resp.principal}${resp.realm ? `@${resp.realm}` : ''} (KVNO ${resp.previous_kvno} -> ${resp.new_kvno}).${suffix}`;
+    } catch (e) {
+      errorBanner = e instanceof Error ? e.message : 'Kerberos keytab rotation failed';
+    } finally {
+      rotatingKeytab = false;
     }
   }
 
@@ -648,6 +669,60 @@
                 {savingReadOnly ? '...' : isReadOnly ? i18n.t('settings.disable_read_only') : i18n.t('settings.enable_read_only')}
               </button>
             </section>
+
+            {#if keytabRotation}
+              <section
+                class="rounded-xl border p-4 space-y-3"
+                style="background-color: var(--bg-main); border-color: var(--border-color);"
+              >
+                <div class="flex items-center justify-between gap-2">
+                  <h2 class="text-sm font-bold">Kerberos Keytab &amp; Principal Rotation</h2>
+                  <StatusBadge
+                    status={keytabRotation.enabled ? 'on_site' : 'clocked_out'}
+                    label={keytabRotation.enabled ? 'AUTO-ROTATION ACTIVE' : 'DISABLED'}
+                  />
+                </div>
+                <p class="text-xs" style="color: var(--text-muted);">
+                  Rotates the service principal password over RFC 3244 (kpasswd) via adkit, updates all configured SPNs atomically, retains the prior KVNO, and hot-reloads the SPNEGO acceptor without restart.
+                </p>
+                {#if keytabRotation.enabled}
+                  <dl class="grid grid-cols-2 gap-1.5 text-xs">
+                    {#if keytabRotation.principal}
+                      <dt style="color: var(--text-muted);">Principal</dt>
+                      <dd class="font-medium">{keytabRotation.principal}{keytabRotation.realm ? `@${keytabRotation.realm}` : ''}</dd>
+                    {/if}
+                    {#if keytabRotation.current_kvno}
+                      <dt style="color: var(--text-muted);">Current KVNO</dt>
+                      <dd class="font-medium tabular-nums">{keytabRotation.current_kvno}</dd>
+                    {/if}
+                    {#if keytabRotation.interval}
+                      <dt style="color: var(--text-muted);">Interval</dt>
+                      <dd class="font-medium">{keytabRotation.interval}</dd>
+                    {/if}
+                    {#if keytabRotation.last_rotated_at}
+                      <dt style="color: var(--text-muted);">Last Rotated</dt>
+                      <dd class="font-medium tabular-nums">{keytabRotation.last_rotated_at}</dd>
+                    {/if}
+                    {#if keytabRotation.next_rotation_at}
+                      <dt style="color: var(--text-muted);">Next Due</dt>
+                      <dd class="font-medium tabular-nums">{keytabRotation.next_rotation_at}</dd>
+                    {/if}
+                  </dl>
+                  {#if keytabRotation.last_error}
+                    <p class="text-xs text-rose-400">Last rotation error: {keytabRotation.last_error}</p>
+                  {/if}
+                  <button
+                    type="button"
+                    disabled={roleName !== 'admin' || rotatingKeytab}
+                    onclick={handleRotateKeytab}
+                    class="rounded-lg border px-3.5 py-1.5 text-xs font-semibold disabled:opacity-40"
+                    style="border-color: var(--border-color);"
+                  >
+                    {rotatingKeytab ? 'Rotating...' : 'Rotate Keytab Now'}
+                  </button>
+                {/if}
+              </section>
+            {/if}
 
             <section
               class="rounded-xl border p-4 space-y-2"

@@ -20,9 +20,9 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 	actor := actorFromRequest(r)
 	if actor.CompanyID <= 0 || actor.EmployeeNo <= 0 {
 		writeJSON(w, http.StatusOK, map[string]any{
-			"unbound":   true,
-			"principal": actor.Principal,
-			"role_name": actor.Role.String(),
+			"unbound":        true,
+			jsonKeyPrincipal: actor.Principal,
+			"role_name":      actor.Role.String(),
 		})
 		return
 	}

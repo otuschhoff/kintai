@@ -29,28 +29,32 @@ import (
 )
 
 const (
-	cspHeaderValue  = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'"
-	hstsValue       = "max-age=31536000; includeSubDomains"
-	jsonKeyStatus   = "status"
-	jsonKeyReadOnly = "read_only"
+	cspHeaderValue        = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'"
+	hstsValue             = "max-age=31536000; includeSubDomains"
+	jsonKeyStatus         = "status"
+	jsonKeyReadOnly       = "read_only"
+	jsonKeyPrincipal      = "principal"
+	jsonKeyKeytabRotation = "keytab_rotation"
 )
 
 // Dependencies bundles all services wired into [Server].
 type Dependencies struct {
-	Config     config.Config
-	Logger     *slog.Logger
-	Auditor    *audit.Logger
-	DB         *db.Handle
-	ArchiveDB  *db.Handle
-	Store      *store.Store
-	Sessions   *auth.SessionStore
-	OIDC       *auth.OIDCHandler
-	SPNEGO     *auth.SPNEGOHandler
-	Attendance *attendance.Service
-	Leave      *leave.Service
-	Approval   *approval.Service
-	HRAdmin    *hradmin.Service
-	PDF        *reports.PDFRenderer
+	Config        config.Config
+	Logger        *slog.Logger
+	Auditor       *audit.Logger
+	DB            *db.Handle
+	ArchiveDB     *db.Handle
+	Store         *store.Store
+	Sessions      *auth.SessionStore
+	OIDC          *auth.OIDCHandler
+	SPNEGO        *auth.SPNEGOHandler
+	KeytabRotator auth.KeytabRotator
+	ReloadKeytab  func() error
+	Attendance    *attendance.Service
+	Leave         *leave.Service
+	Approval      *approval.Service
+	HRAdmin       *hradmin.Service
+	PDF           *reports.PDFRenderer
 }
 
 // Server serves kintai's REST API, SSE stream, and embedded SPA.
@@ -127,6 +131,7 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	mux.Handle("GET /api/v1/me", s.guard(auth.RoleEmployee, http.HandlerFunc(s.handleMe)))
 	mux.Handle("GET /api/v1/settings", s.guard(auth.RoleEmployee, http.HandlerFunc(s.handleGetSettings)))
 	mux.Handle("PUT /api/v1/settings/read-only", s.guard(auth.RoleAdmin, http.HandlerFunc(s.handleSetReadOnly)))
+	mux.Handle("POST /api/v1/settings/keytab-rotate", s.guard(auth.RoleAdmin, http.HandlerFunc(s.handleRotateKeytab)))
 	mux.Handle("POST /api/v1/admin/impersonate", s.guard(auth.RoleAdmin, http.HandlerFunc(s.handleStartImpersonation)))
 	mux.Handle("DELETE /api/v1/admin/impersonate", s.guard(auth.RoleEmployee, http.HandlerFunc(s.handleStopImpersonation)))
 	mux.Handle("POST /auth/logout", s.guard(auth.RoleEmployee, http.HandlerFunc(s.handleLogout)))
@@ -183,6 +188,7 @@ func isReadOnlySafePost(p string) bool {
 		p == "/api/v1/reports/pdf" ||
 		p == "/api/v1/export" ||
 		p == "/api/v1/settings/read-only" ||
+		p == "/api/v1/settings/keytab-rotate" ||
 		p == "/api/v1/admin/impersonate"
 }
 
@@ -196,7 +202,105 @@ func (s *Server) settingsPayload() map[string]any {
 		"storage_mode":        string(s.deps.Config.Storage.Mode),
 		"notify_mode":         string(s.deps.Config.Notify.Mode),
 		"seki_bridge_enabled": s.deps.Config.SekiBridge.Enabled,
+		jsonKeyKeytabRotation: s.keytabRotationSummary(),
 	}
+}
+
+func (s *Server) keytabRotationSummary() map[string]any {
+	kr := s.deps.Config.EffectiveKeytabRotation()
+	out := map[string]any{
+		"enabled":         kr.Enabled && s.deps.KeytabRotator != nil,
+		jsonKeyPrincipal:  kr.Principal,
+		"additional_spns": kr.AdditionalSPNs,
+	}
+	if kr.Interval > 0 {
+		out["interval"] = kr.Interval.String()
+	}
+	if s.deps.KeytabRotator == nil {
+		return out
+	}
+	st := s.deps.KeytabRotator.RotationStatus()
+	out["enabled"] = st.Enabled
+	out["background"] = st.Background
+	if st.Principal != "" {
+		out[jsonKeyPrincipal] = st.Principal
+	}
+	if st.Realm != "" {
+		out["realm"] = st.Realm
+	}
+	out["current_kvno"] = st.CurrentKVNO
+	if st.Interval > 0 {
+		out["interval"] = st.Interval.String()
+	}
+	if !st.KeyTimestamp.IsZero() {
+		out["key_timestamp"] = st.KeyTimestamp.UTC().Format(time.RFC3339)
+		if st.Interval > 0 {
+			out["next_rotation_at"] = st.KeyTimestamp.Add(st.Interval).UTC().Format(time.RFC3339)
+		}
+	}
+	if !st.LastRotatedAt.IsZero() {
+		out["last_rotated_at"] = st.LastRotatedAt.UTC().Format(time.RFC3339)
+	}
+	if !st.LastAttemptAt.IsZero() {
+		out["last_attempt_at"] = st.LastAttemptAt.UTC().Format(time.RFC3339)
+	}
+	if st.LastError != nil {
+		out["last_error"] = st.LastError.Error()
+	}
+	return out
+}
+
+func (s *Server) handleRotateKeytab(w http.ResponseWriter, r *http.Request) {
+	if s.deps.KeytabRotator == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "keytab password rotation is not enabled")
+		return
+	}
+	actor := actorFromRequest(r)
+	res, err := s.deps.KeytabRotator.RotatePassword(r.Context())
+	if err != nil {
+		if s.deps.Auditor != nil {
+			s.deps.Auditor.Record(r.Context(), audit.Event{
+				Actor:   actor.Principal,
+				Role:    actor.Role.String(),
+				Action:  "settings.keytab_rotate",
+				Target:  "keytab",
+				Outcome: audit.OutcomeError,
+				Detail:  err.Error(),
+			})
+		}
+		writeJSONError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	reloadWarning := ""
+	if s.deps.ReloadKeytab != nil {
+		if rErr := s.deps.ReloadKeytab(); rErr != nil {
+			reloadWarning = rErr.Error()
+			s.deps.Logger.WarnContext(r.Context(), "post-rotation SPNEGO acceptor reload failed", "error", reloadWarning)
+		}
+	}
+	if s.deps.Auditor != nil {
+		s.deps.Auditor.Record(r.Context(), audit.Event{
+			Actor:   actor.Principal,
+			Role:    actor.Role.String(),
+			Action:  "settings.keytab_rotate",
+			Target:  "keytab",
+			Outcome: audit.OutcomeSuccess,
+			Detail:  fmt.Sprintf("rotated principal %s@%s kvno %d -> %d via %s", res.Principal, res.Realm, res.PreviousKVNO, res.NewKVNO, res.KPasswdServer),
+		})
+	}
+	summary := s.keytabRotationSummary()
+	s.sse.Broadcast(SSEEvent{Type: "settings_changed", Payload: map[string]any{jsonKeyKeytabRotation: summary}})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"rotated":             res.Rotated,
+		jsonKeyPrincipal:      res.Principal,
+		"realm":               res.Realm,
+		"previous_kvno":       res.PreviousKVNO,
+		"new_kvno":            res.NewKVNO,
+		"rotated_at":          res.RotatedAt.UTC().Format(time.RFC3339),
+		"kpasswd_server":      res.KPasswdServer,
+		"reload_warning":      reloadWarning,
+		jsonKeyKeytabRotation: summary,
+	})
 }
 
 func (s *Server) handleAuthProviders(w http.ResponseWriter, _ *http.Request) {

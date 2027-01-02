@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -115,6 +116,7 @@ func newRootCommand(logger *slog.Logger, stdout io.Writer) *cobra.Command {
 		newServeCommand(logger, &cfgPath),
 		newHealthcheckCommand(logger),
 		newMigrateCommand(logger, &cfgPath),
+		newKeytabCommand(logger, stdout, &cfgPath),
 	)
 	return root
 }
@@ -261,11 +263,11 @@ func serveApp(ctx context.Context, logger *slog.Logger, cfg config.Config) error
 		cfg.Auth.SessionIdleTTL, cfg.Auth.SessionAbsTTL,
 		cfg.Auth.MaxSessions, cfg.Server.AllowInsecureHTTP, nil,
 	)
-	oidcHandler, spnegoHandler, cleanupAuth, err := initAuthHandlers(ctx, cfg, sessions, newIdentityBinder(st))
+	authRes, err := initAuthHandlers(ctx, cfg, sessions, newIdentityBinder(st), logger)
 	if err != nil {
 		return err
 	}
-	defer cleanupAuth()
+	defer authRes.close()
 
 	leaveSvc := leave.NewService(st, nil)
 	attSvc := attendance.NewService(st, leaveSvc, auditor, nil)
@@ -273,20 +275,22 @@ func serveApp(ctx context.Context, logger *slog.Logger, cfg config.Config) error
 	hrSvc := hradmin.NewService(st, leaveSvc, sekiCli, auditor, nil)
 
 	webSrv, err := web.NewServer(web.Dependencies{
-		Config:     cfg,
-		Logger:     logger,
-		Auditor:    auditor,
-		DB:         handle,
-		ArchiveDB:  archiveHandle,
-		Store:      st,
-		Sessions:   sessions,
-		OIDC:       oidcHandler,
-		SPNEGO:     spnegoHandler,
-		Attendance: attSvc,
-		Leave:      leaveSvc,
-		Approval:   appSvc,
-		HRAdmin:    hrSvc,
-		PDF:        reports.NewPDFRenderer("", nil),
+		Config:        cfg,
+		Logger:        logger,
+		Auditor:       auditor,
+		DB:            handle,
+		ArchiveDB:     archiveHandle,
+		Store:         st,
+		Sessions:      sessions,
+		OIDC:          authRes.oidc,
+		SPNEGO:        authRes.spnego,
+		KeytabRotator: authRes.rotator,
+		ReloadKeytab:  authRes.reloadKeytab,
+		Attendance:    attSvc,
+		Leave:         leaveSvc,
+		Approval:      appSvc,
+		HRAdmin:       hrSvc,
+		PDF:           reports.NewPDFRenderer("", nil),
 	})
 	if err != nil {
 		return fmt.Errorf("init web server: %w", err)
@@ -370,61 +374,88 @@ func newIdentityBinder(st *store.Store) auth.IdentityBinder {
 	}
 }
 
-func initAuthHandlers(
+type authWiring struct {
+	oidc         *auth.OIDCHandler
+	spnego       *auth.SPNEGOHandler
+	rotator      auth.KeytabRotator
+	reloadKeytab func() error
+	close        func()
+}
+
+func buildKeytabRotationOptions(kr config.KeytabRotationConfig) auth.KeytabRotationOptions {
+	return auth.KeytabRotationOptions{
+		Enabled:             kr.Enabled,
+		Principal:           kr.Principal,
+		Interval:            kr.Interval,
+		Background:          true,
+		PasswordLength:      kr.PasswordLength,
+		RetainPreviousKVNOs: kr.RetainPreviousKVNOs,
+		DropPreviousKVNOs:   kr.DropPreviousKVNOs,
+		AdditionalSPNs:      kr.AdditionalSPNs,
+	}
+}
+
+func buildOIDCHandler(cfg config.Config, sessions *auth.SessionStore, binder auth.IdentityBinder) *auth.OIDCHandler {
+	if !cfg.Auth.OIDC.Enabled {
+		return nil
+	}
+	issuer := strings.TrimSpace(cfg.Auth.OIDC.IssuerURL)
+	if issuer == "" && strings.TrimSpace(cfg.Auth.OIDC.TenantID) != "" {
+		issuer = fmt.Sprintf("https://login.microsoftonline.com/%s/v2.0", strings.TrimSpace(cfg.Auth.OIDC.TenantID))
+	}
+	secret := ""
+	if envName := strings.TrimSpace(cfg.Auth.OIDC.ClientSecretEnv); envName != "" {
+		secret = os.Getenv(envName)
+	}
+	return auth.NewOIDCHandler(auth.OIDCHandlerOptions{
+		IssuerURL:    issuer,
+		ClientID:     cfg.Auth.OIDC.ClientID,
+		ClientSecret: secret,
+		RedirectURL:  cfg.Auth.OIDC.RedirectURL,
+		Mapper: auth.NewRoleMapper(
+			cfg.Auth.OIDC.EmployeeGroups,
+			cfg.Auth.OIDC.ManagerGroups,
+			cfg.Auth.OIDC.HRGroups,
+			cfg.Auth.OIDC.AdminGroups,
+		),
+		Binder:       binder,
+		SecureCookie: !cfg.Server.AllowInsecureHTTP,
+	}, sessions)
+}
+
+func initSPNEGOHandler(
 	ctx context.Context,
 	cfg config.Config,
+	kr config.KeytabRotationConfig,
+	rotOpts auth.KeytabRotationOptions,
 	sessions *auth.SessionStore,
 	binder auth.IdentityBinder,
-) (*auth.OIDCHandler, *auth.SPNEGOHandler, func(), error) {
-	var oidcHandler *auth.OIDCHandler
-	if cfg.Auth.OIDC.Enabled {
-		issuer := strings.TrimSpace(cfg.Auth.OIDC.IssuerURL)
-		if issuer == "" && strings.TrimSpace(cfg.Auth.OIDC.TenantID) != "" {
-			issuer = fmt.Sprintf("https://login.microsoftonline.com/%s/v2.0", strings.TrimSpace(cfg.Auth.OIDC.TenantID))
-		}
-		secret := ""
-		if envName := strings.TrimSpace(cfg.Auth.OIDC.ClientSecretEnv); envName != "" {
-			secret = os.Getenv(envName)
-		}
-		oidcHandler = auth.NewOIDCHandler(auth.OIDCHandlerOptions{
-			IssuerURL:    issuer,
-			ClientID:     cfg.Auth.OIDC.ClientID,
-			ClientSecret: secret,
-			RedirectURL:  cfg.Auth.OIDC.RedirectURL,
-			Mapper: auth.NewRoleMapper(
-				cfg.Auth.OIDC.EmployeeGroups,
-				cfg.Auth.OIDC.ManagerGroups,
-				cfg.Auth.OIDC.HRGroups,
-				cfg.Auth.OIDC.AdminGroups,
-			),
-			Binder:       binder,
-			SecureCookie: !cfg.Server.AllowInsecureHTTP,
-		}, sessions)
-	}
-
-	if !cfg.Auth.SPNEGO.Enabled {
-		return oidcHandler, nil, func() {}, nil
-	}
-
+	sharesKeytab bool,
+) (*auth.SPNEGOHandler, *auth.ADGroupAuthorizer, func() error, func(), error) {
 	verifier, err := auth.NewAdkitAcceptor(cfg.Auth.SPNEGO.KeytabPath, cfg.Auth.SPNEGO.ServicePrincipal)
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("init spnego verifier: %w", err)
+		return nil, nil, nil, nil, fmt.Errorf("init spnego verifier: %w", err)
 	}
 	adDomain := strings.TrimSpace(cfg.Auth.SPNEGO.Domain)
 	if adDomain == "" {
 		adDomain = strings.TrimSpace(cfg.Storage.MSSQL.Realm)
 	}
-	authorizer, err := auth.NewADGroupAuthorizer(auth.ADGroupAuthorizerOptions{
+	authorizerOpts := auth.ADGroupAuthorizerOptions{
 		Domain:         adDomain,
 		KeytabFile:     cfg.Auth.SPNEGO.KeytabPath,
+		Principal:      kr.Principal,
 		AdminGroups:    cfg.Auth.SPNEGO.AdminGroups,
 		HRGroups:       cfg.Auth.SPNEGO.HRGroups,
 		ManagerGroups:  cfg.Auth.SPNEGO.ManagerGroups,
 		EmployeeGroups: cfg.Auth.SPNEGO.EmployeeGroups,
-	})
+	}
+	if sharesKeytab {
+		authorizerOpts.Rotation = rotOpts
+	}
+	authorizer, err := auth.NewADGroupAuthorizer(authorizerOpts)
 	if err != nil {
 		_ = verifier.Close()
-		return nil, nil, nil, fmt.Errorf("init spnego authorizer: %w", err)
+		return nil, nil, nil, nil, fmt.Errorf("init spnego authorizer: %w", err)
 	}
 	cleanup := func() {
 		shutCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), config.DefaultShutdownTimeout)
@@ -432,9 +463,80 @@ func initAuthHandlers(
 		_ = authorizer.Close(shutCtx)
 		_ = verifier.Close()
 	}
-	spnegoHandler := auth.NewSPNEGOHandler(verifier, authorizer, sessions, time.Now)
-	spnegoHandler.SetIdentityBinder(binder)
-	return oidcHandler, spnegoHandler, cleanup, nil
+	handler := auth.NewSPNEGOHandler(verifier, authorizer, sessions, time.Now)
+	handler.SetIdentityBinder(binder)
+	return handler, authorizer, verifier.Reload, cleanup, nil
+}
+
+func initAuthHandlers(
+	ctx context.Context,
+	cfg config.Config,
+	sessions *auth.SessionStore,
+	binder auth.IdentityBinder,
+	logger *slog.Logger,
+) (authWiring, error) {
+	var cleanups []func()
+	closeAll := func() {
+		for _, fn := range slices.Backward(cleanups) {
+			fn()
+		}
+	}
+
+	res := authWiring{
+		oidc:  buildOIDCHandler(cfg, sessions, binder),
+		close: closeAll,
+	}
+
+	kr := cfg.EffectiveKeytabRotation()
+	rotOpts := buildKeytabRotationOptions(kr)
+	spnegoSharesKeytab := cfg.Auth.SPNEGO.Enabled && kr.Enabled && strings.TrimSpace(cfg.Auth.SPNEGO.KeytabPath) == kr.KeytabPath
+
+	if cfg.Auth.SPNEGO.Enabled {
+		handler, authorizer, reloadFn, cleanup, err := initSPNEGOHandler(ctx, cfg, kr, rotOpts, sessions, binder, spnegoSharesKeytab)
+		if err != nil {
+			closeAll()
+			return authWiring{}, err
+		}
+		cleanups = append(cleanups, cleanup)
+		res.spnego = handler
+		if spnegoSharesKeytab {
+			res.rotator = authorizer
+		}
+		res.reloadKeytab = reloadFn
+	}
+
+	if kr.Enabled && res.rotator == nil {
+		standalone, err := auth.NewStandaloneKeytabRotator(kr.Domain, kr.KeytabPath, rotOpts)
+		if err != nil {
+			closeAll()
+			return authWiring{}, fmt.Errorf("init standalone keytab rotator: %w", err)
+		}
+		cleanups = append(cleanups, func() {
+			shutCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), config.DefaultShutdownTimeout)
+			defer cancel()
+			_ = standalone.Close(shutCtx)
+		})
+		res.rotator = standalone
+	}
+
+	if res.rotator != nil {
+		if err := res.rotator.StartPasswordRotation(); err != nil {
+			closeAll()
+			return authWiring{}, fmt.Errorf("start background keytab rotation: %w", err)
+		}
+		if logger != nil {
+			st := res.rotator.RotationStatus()
+			logger.InfoContext(ctx, "adkit automatic principal password/keytab rotation started",
+				"principal", kr.Principal,
+				"domain", kr.Domain,
+				"keytab_path", kr.KeytabPath,
+				"interval", st.Interval.String(),
+				"additional_spns", kr.AdditionalSPNs,
+			)
+		}
+	}
+
+	return res, nil
 }
 
 func openArchiveDB(ctx context.Context, cfg config.Config) (*db.Handle, func(), error) {

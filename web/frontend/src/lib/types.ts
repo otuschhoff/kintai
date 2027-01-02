@@ -105,11 +105,39 @@ export interface PresenceEntry {
   long_absence?: boolean;
 }
 
+export interface KeytabRotationStatus {
+  enabled: boolean;
+  background?: boolean;
+  principal?: string;
+  realm?: string;
+  current_kvno?: number;
+  interval?: string;
+  key_timestamp?: string;
+  last_rotated_at?: string;
+  last_attempt_at?: string;
+  next_rotation_at?: string;
+  last_error?: string;
+  additional_spns?: string[];
+}
+
+export interface KeytabRotateResponse {
+  rotated: boolean;
+  principal: string;
+  realm: string;
+  previous_kvno: number;
+  new_kvno: number;
+  rotated_at: string;
+  kpasswd_server: string;
+  reload_warning?: string;
+  keytab_rotation?: KeytabRotationStatus;
+}
+
 export interface SettingsResponse {
   read_only: boolean;
   storage_mode: string;
   notify_mode: string;
   seki_bridge_enabled: boolean;
+  keytab_rotation?: KeytabRotationStatus;
 }
 
 export type NavSection =

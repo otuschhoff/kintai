@@ -8,7 +8,7 @@ function keepDistPlaceholder(): Plugin {
     name: 'kintai-keep-dist-placeholder',
     apply: 'build',
     closeBundle() {
-      writeFileSync(resolve(__dirname, 'dist/.gitkeep'), '');
+      writeFileSync(resolve(import.meta.dirname, 'dist/.gitkeep'), '');
     }
   };
 }

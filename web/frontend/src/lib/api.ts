@@ -1,6 +1,7 @@
 import type {
   DashboardResponse,
   EmployeeSummary,
+  KeytabRotateResponse,
   MeResponse,
   MonthlyTimesheet,
   PresenceEntry,
@@ -88,6 +89,11 @@ export const api = {
     return requestJSON<SettingsResponse>('/api/v1/settings/read-only', {
       method: 'PUT',
       body: JSON.stringify({ read_only: readOnly })
+    });
+  },
+  rotateKeytab(): Promise<KeytabRotateResponse> {
+    return requestJSON<KeytabRotateResponse>('/api/v1/settings/keytab-rotate', {
+      method: 'POST'
     });
   },
   searchEmployees(query: string): Promise<EmployeeSummary[]> {
