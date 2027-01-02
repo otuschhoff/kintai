@@ -4,7 +4,7 @@ go 1.27.1
 
 require (
 	github.com/microsoft/go-mssqldb v1.12.0
-	github.com/otuschhoff/adkit v0.10.2
+	github.com/otuschhoff/adkit v0.10.3
 	github.com/otuschhoff/csspdf v0.4.1
 	github.com/otuschhoff/tblx v0.7.0
 	github.com/otuschhoff/ztmail v0.7.2
